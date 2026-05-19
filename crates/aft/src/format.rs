@@ -432,6 +432,7 @@ fn lang_key(lang: LangId) -> &'static str {
         LangId::Vue => "vue",
         LangId::Json => "json",
         LangId::Scala => "scala",
+        LangId::Java => "java",
         LangId::Html => "html",
         LangId::Markdown => "markdown",
     }
@@ -574,7 +575,8 @@ fn formatter_candidates(lang: LangId, config: &Config, file_str: &str) -> Vec<To
         | LangId::Solidity
         | LangId::Vue
         | LangId::Json
-        | LangId::Scala => Vec::new(),
+        | LangId::Scala
+        | LangId::Java => Vec::new(),
         LangId::Html => Vec::new(),
         LangId::Markdown => Vec::new(),
     }
@@ -677,7 +679,8 @@ fn checker_candidates(lang: LangId, config: &Config, file_str: &str) -> Vec<Tool
         | LangId::Solidity
         | LangId::Vue
         | LangId::Json
-        | LangId::Scala => Vec::new(),
+        | LangId::Scala
+        | LangId::Java => Vec::new(),
         LangId::Html => Vec::new(),
         LangId::Markdown => Vec::new(),
     }
@@ -890,6 +893,7 @@ fn placeholder_file_for_language(project_root: &Path, lang: LangId) -> PathBuf {
         LangId::Vue => "aft-tool-detection.vue",
         LangId::Json => "aft-tool-detection.json",
         LangId::Scala => "aft-tool-detection.scala",
+        LangId::Java => "aft-tool-detection.java",
         LangId::Html => "aft-tool-detection.html",
         LangId::Markdown => "aft-tool-detection.md",
     };

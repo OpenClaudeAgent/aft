@@ -459,6 +459,7 @@ fn find_scope_container(
         | LangId::Vue
         | LangId::Json
         | LangId::Scala
+        | LangId::Java
         | LangId::Html
         | LangId::Markdown => {}
     }

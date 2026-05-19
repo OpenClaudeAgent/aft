@@ -40,6 +40,7 @@ impl IndentStyle {
             | LangId::Vue
             | LangId::Json
             | LangId::Scala => IndentStyle::Spaces(2),
+            LangId::Java => IndentStyle::Spaces(4),
             LangId::Rust => IndentStyle::Spaces(4),
             LangId::Go => IndentStyle::Tabs,
             LangId::C | LangId::Cpp | LangId::Zig | LangId::CSharp | LangId::Bash => {

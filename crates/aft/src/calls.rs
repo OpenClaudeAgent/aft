@@ -20,6 +20,7 @@ pub fn call_node_kinds(lang: LangId) -> Vec<&'static str> {
         LangId::Python => vec!["call"],
         LangId::Rust => vec!["call_expression", "macro_invocation"],
         LangId::Solidity | LangId::Scala => vec!["call_expression"],
+        LangId::Java => vec!["method_invocation", "object_creation_expression"],
         LangId::C
         | LangId::Cpp
         | LangId::Zig

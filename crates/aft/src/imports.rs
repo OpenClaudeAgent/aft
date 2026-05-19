@@ -182,7 +182,8 @@ pub fn parse_imports(source: &str, tree: &Tree, lang: LangId) -> ImportBlock {
         | LangId::Solidity
         | LangId::Vue
         | LangId::Json
-        | LangId::Scala => ImportBlock::empty(),
+        | LangId::Scala
+        | LangId::Java => ImportBlock::empty(),
         LangId::Html | LangId::Markdown => ImportBlock::empty(),
     }
 }
@@ -428,7 +429,8 @@ pub fn generate_import_line_with_namespace(
         | LangId::Solidity
         | LangId::Vue
         | LangId::Json
-        | LangId::Scala => String::new(),
+        | LangId::Scala
+        | LangId::Java => String::new(),
         LangId::Html | LangId::Markdown => String::new(),
     }
 }
@@ -470,7 +472,8 @@ pub fn classify_group(lang: LangId, module_path: &str) -> ImportGroup {
         | LangId::Solidity
         | LangId::Vue
         | LangId::Json
-        | LangId::Scala => ImportGroup::External,
+        | LangId::Scala
+        | LangId::Java => ImportGroup::External,
         LangId::Html | LangId::Markdown => ImportGroup::External,
     }
 }

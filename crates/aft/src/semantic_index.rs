@@ -2208,6 +2208,7 @@ pub fn is_semantic_indexed_extension(path: &Path) -> bool {
                 | "zsh"
                 | "sol"
                 | "vue"
+                | "java"
         )
     )
 }
@@ -2525,6 +2526,46 @@ mod tests {
         index
             .file_hashes
             .insert(file.to_path_buf(), cache_freshness::zero_hash());
+    }
+
+    #[test]
+    fn java_files_are_semantic_indexed() {
+        let dir = tempfile::tempdir().expect("create temp dir");
+        let project = fs::canonicalize(dir.path()).expect("canonical project");
+        let file = project.join("SampleService.java");
+        fs::write(
+            &file,
+            r#"package com.example.sample;
+
+public class SampleService {
+    public SampleResult createResult(SampleInput input) {
+        return new SampleResult(input);
+    }
+}
+
+record SampleResult(SampleInput input) {
+    String label() {
+        return input.value();
+    }
+}
+
+interface SampleInput {
+    String value();
+}
+"#,
+        )
+        .expect("write Java source");
+
+        assert!(is_semantic_indexed_extension(&file));
+
+        let mut parsers = HashMap::new();
+        let chunks = collect_file_chunks(&project, &file, &mut parsers).expect("collect chunks");
+        let names: Vec<&str> = chunks.iter().map(|chunk| chunk.name.as_str()).collect();
+
+        assert!(names.contains(&"SampleService"), "chunks: {names:?}");
+        assert!(names.contains(&"createResult"), "chunks: {names:?}");
+        assert!(names.contains(&"SampleResult"), "chunks: {names:?}");
+        assert!(names.contains(&"SampleInput"), "chunks: {names:?}");
     }
 
     #[test]

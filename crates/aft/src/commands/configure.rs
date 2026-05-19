@@ -482,6 +482,7 @@ fn lang_key(lang: LangId) -> &'static str {
         LangId::Vue => "vue",
         LangId::Json => "json",
         LangId::Scala => "scala",
+        LangId::Java => "java",
         LangId::Html => "html",
         LangId::Markdown => "markdown",
     }
@@ -618,7 +619,8 @@ fn formatter_candidates(
         | LangId::Solidity
         | LangId::Vue
         | LangId::Json
-        | LangId::Scala => Vec::new(),
+        | LangId::Scala
+        | LangId::Java => Vec::new(),
         LangId::Html | LangId::Markdown => Vec::new(),
     }
 }
@@ -677,7 +679,8 @@ fn checker_candidates(lang: LangId, config: &crate::config::Config) -> Vec<Confi
         | LangId::Solidity
         | LangId::Vue
         | LangId::Json
-        | LangId::Scala => Vec::new(),
+        | LangId::Scala
+        | LangId::Java => Vec::new(),
         LangId::Html | LangId::Markdown => Vec::new(),
     }
 }

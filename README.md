@@ -158,8 +158,8 @@ automatically on first use — no install ceremony required.
 **Currently supported harnesses:** [OpenCode](https://opencode.ai) and [Pi](https://github.com/badlogic/pi-mono/tree/main/packages/coding-agent).
 MCP support for Claude Code / Cursor is on the roadmap.
 
-**Supported languages (17):** TypeScript / TSX, JavaScript / JSX, Python, Rust, Go, C, C++,
-C#, Zig, Bash / Shell, HTML, Markdown, Solidity, and Vue. All 17 work with `aft_outline`,
+**Supported languages (18):** TypeScript / TSX, JavaScript / JSX, Python, Rust, Go, Java, C, C++,
+C#, Zig, Bash / Shell, HTML, Markdown, Solidity, Scala, and Vue. All 18 work with `aft_outline`,
 `aft_zoom`, `read`/`edit`/`write`, and the rest of the structural tool surface. AST pattern
 search and replace (`ast_grep_search` / `ast_grep_replace`) covers TS/JS, Python, Rust, Go,
 C, C++, C#, Zig, Solidity, and Vue. Import management (`aft_import`) covers TS/JS/TSX, Python,
@@ -1594,7 +1594,7 @@ adapter package per harness:
                   │     aft binary         │  ← shared core
                   │       (Rust)           │
                   ├────────────────────────┤
-                  │ • tree-sitter (17 lang)│
+                  │ • tree-sitter (18 lang)│
                   │ • symbols & call graph │
                   │ • diff/format/backup   │
                   │ • LSP client           │
@@ -1634,6 +1634,7 @@ indexes, and downloaded LSP servers persist there across sessions.
 | Python | ✓ | ✓ | ✓ | ✓ |
 | Rust | ✓ | ✓ | ✓ | partial |
 | Go | ✓ | ✓ | ✓ | partial |
+| Java | ✓ | ✓ | — | — |
 | C | ✓ | ✓ | — | — |
 | C++ | ✓ | ✓ | — | — |
 | C# | ✓ | ✓ | — | — |
@@ -1642,6 +1643,7 @@ indexes, and downloaded LSP servers persist there across sessions.
 | HTML | ✓ | ✓ | — | — |
 | Markdown | ✓ | ✓ | — | — |
 | Solidity | ✓ | ✓ | — | — |
+| Scala | ✓ | ✓ | — | — |
 | Vue | ✓ | ✓ | — | — |
 
 ---

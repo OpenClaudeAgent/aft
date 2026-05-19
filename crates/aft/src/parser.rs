@@ -383,6 +383,32 @@ const SCALA_QUERY: &str = r#"
   name: (type_identifier) @type.name) @type.def
 "#;
 
+const JAVA_QUERY: &str = r#"
+;; types
+(class_declaration
+  name: (identifier) @class.name) @class.def
+
+(interface_declaration
+  name: (identifier) @interface.name) @interface.def
+
+(record_declaration
+  name: (identifier) @record.name) @record.def
+
+(enum_declaration
+  name: (identifier) @enum.name) @enum.def
+
+;; members
+(method_declaration
+  name: (identifier) @method.name) @method.def
+
+(constructor_declaration
+  name: (identifier) @constructor.name) @constructor.def
+
+(field_declaration
+  declarator: (variable_declarator
+    name: (identifier) @field.name)) @field.def
+"#;
+
 /// Supported language identifier.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum LangId {
@@ -403,6 +429,7 @@ pub enum LangId {
     Vue,
     Json,
     Scala,
+    Java,
 }
 
 /// Maps file extension to language identifier.
@@ -426,6 +453,7 @@ pub fn detect_language(path: &Path) -> Option<LangId> {
         "vue" => Some(LangId::Vue),
         "json" | "jsonc" => Some(LangId::Json),
         "scala" | "sc" => Some(LangId::Scala),
+        "java" => Some(LangId::Java),
         _ => None,
     }
 }
@@ -450,6 +478,7 @@ pub fn grammar_for(lang: LangId) -> Language {
         LangId::Vue => tree_sitter_vue::LANGUAGE.into(),
         LangId::Json => tree_sitter_json::LANGUAGE.into(),
         LangId::Scala => tree_sitter_scala::LANGUAGE.into(),
+        LangId::Java => tree_sitter_java::LANGUAGE.into(),
     }
 }
 
@@ -472,6 +501,7 @@ fn query_for(lang: LangId) -> Option<&'static str> {
         LangId::Vue => None,
         LangId::Json => None,
         LangId::Scala => Some(SCALA_QUERY),
+        LangId::Java => Some(JAVA_QUERY),
     }
 }
 
@@ -500,6 +530,8 @@ static SOL_QUERY_CACHE: LazyLock<Result<Query, String>> =
     LazyLock::new(|| compile_query(LangId::Solidity));
 static SCALA_QUERY_CACHE: LazyLock<Result<Query, String>> =
     LazyLock::new(|| compile_query(LangId::Scala));
+static JAVA_QUERY_CACHE: LazyLock<Result<Query, String>> =
+    LazyLock::new(|| compile_query(LangId::Java));
 
 fn compile_query(lang: LangId) -> Result<Query, String> {
     let query_src = query_for(lang).ok_or_else(|| format!("missing query for {lang:?}"))?;
@@ -523,6 +555,7 @@ fn cached_query_for(lang: LangId) -> Result<Option<&'static Query>, AftError> {
         LangId::Bash => Some(&*BASH_QUERY_CACHE),
         LangId::Solidity => Some(&*SOL_QUERY_CACHE),
         LangId::Scala => Some(&*SCALA_QUERY_CACHE),
+        LangId::Java => Some(&*JAVA_QUERY_CACHE),
         LangId::Html | LangId::Markdown | LangId::Vue | LangId::Json => None,
     };
 
@@ -1037,6 +1070,7 @@ pub fn extract_symbols_from_tree(
         LangId::Bash => extract_bash_symbols(source, &root, query),
         LangId::Solidity => extract_solidity_symbols(source, &root, query),
         LangId::Scala => extract_scala_symbols(source, &root, query),
+        LangId::Java => extract_java_symbols(source, &root, query),
         LangId::Html | LangId::Markdown | LangId::Vue | LangId::Json => {
             unreachable!("handled before query lookup")
         }
@@ -1122,6 +1156,12 @@ fn node_range_with_decorators_inner(node: &Node, source: &str, lang: LangId) -> 
                 // Include `///` doc comments and `/** */` doc blocks if immediately above
                 let text = node_text(source, &prev);
                 kind == "comment"
+                    && (text.starts_with("///") || text.starts_with("/**"))
+                    && is_adjacent_line(&prev, &current, source)
+            }
+            LangId::Java => {
+                let text = node_text(source, &prev);
+                matches!(kind, "line_comment" | "block_comment" | "comment")
                     && (text.starts_with("///") || text.starts_with("/**"))
                     && is_adjacent_line(&prev, &current, source)
             }
@@ -2247,6 +2287,195 @@ fn csharp_scope_chain(node: &Node, source: &str) -> Vec<String> {
 
     chain.reverse();
     chain
+}
+
+fn java_scope_chain(node: &Node, source: &str) -> Vec<String> {
+    let mut chain = Vec::new();
+    let mut current = node.parent();
+
+    while let Some(parent) = current {
+        if matches!(
+            parent.kind(),
+            "class_declaration"
+                | "interface_declaration"
+                | "record_declaration"
+                | "enum_declaration"
+        ) {
+            if let Some(name_node) = parent.child_by_field_name("name") {
+                chain.push(node_text(source, &name_node).to_string());
+            }
+        }
+        current = parent.parent();
+    }
+
+    chain.reverse();
+    chain
+}
+
+fn java_is_public(node: &Node, source: &str) -> bool {
+    let mut cursor = node.walk();
+    for child in node.children(&mut cursor) {
+        if child.kind() == "modifiers"
+            && node_text(source, &child)
+                .split_whitespace()
+                .any(|part| part == "public")
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn push_java_symbol(
+    symbols: &mut Vec<Symbol>,
+    source: &str,
+    lang: LangId,
+    name_node: Node,
+    def_node: Node,
+    kind: SymbolKind,
+) {
+    let scope_chain = java_scope_chain(&def_node, source);
+    symbols.push(Symbol {
+        name: node_text(source, &name_node).to_string(),
+        kind,
+        range: node_range_with_decorators(&def_node, source, lang),
+        signature: Some(extract_signature(source, &def_node)),
+        scope_chain: scope_chain.clone(),
+        exported: java_is_public(&def_node, source),
+        parent: scope_chain.last().cloned(),
+    });
+}
+
+fn extract_java_symbols(source: &str, root: &Node, query: &Query) -> Result<Vec<Symbol>, AftError> {
+    let lang = LangId::Java;
+    let capture_names = query.capture_names();
+
+    let mut symbols = Vec::new();
+    let mut cursor = QueryCursor::new();
+    let mut matches = cursor.matches(query, *root, source.as_bytes());
+
+    while let Some(m) = {
+        matches.advance();
+        matches.get()
+    } {
+        let mut class_name_node = None;
+        let mut class_def_node = None;
+        let mut interface_name_node = None;
+        let mut interface_def_node = None;
+        let mut record_name_node = None;
+        let mut record_def_node = None;
+        let mut enum_name_node = None;
+        let mut enum_def_node = None;
+        let mut method_name_node = None;
+        let mut method_def_node = None;
+        let mut constructor_name_node = None;
+        let mut constructor_def_node = None;
+        let mut field_name_node = None;
+        let mut field_def_node = None;
+
+        for cap in m.captures {
+            let Some(&name) = capture_names.get(cap.index as usize) else {
+                continue;
+            };
+            match name {
+                "class.name" => class_name_node = Some(cap.node),
+                "class.def" => class_def_node = Some(cap.node),
+                "interface.name" => interface_name_node = Some(cap.node),
+                "interface.def" => interface_def_node = Some(cap.node),
+                "record.name" => record_name_node = Some(cap.node),
+                "record.def" => record_def_node = Some(cap.node),
+                "enum.name" => enum_name_node = Some(cap.node),
+                "enum.def" => enum_def_node = Some(cap.node),
+                "method.name" => method_name_node = Some(cap.node),
+                "method.def" => method_def_node = Some(cap.node),
+                "constructor.name" => constructor_name_node = Some(cap.node),
+                "constructor.def" => constructor_def_node = Some(cap.node),
+                "field.name" => field_name_node = Some(cap.node),
+                "field.def" => field_def_node = Some(cap.node),
+                _ => {}
+            }
+        }
+
+        if let (Some(name_node), Some(def_node)) = (class_name_node, class_def_node) {
+            push_java_symbol(
+                &mut symbols,
+                source,
+                lang,
+                name_node,
+                def_node,
+                SymbolKind::Class,
+            );
+        }
+
+        if let (Some(name_node), Some(def_node)) = (interface_name_node, interface_def_node) {
+            push_java_symbol(
+                &mut symbols,
+                source,
+                lang,
+                name_node,
+                def_node,
+                SymbolKind::Interface,
+            );
+        }
+
+        if let (Some(name_node), Some(def_node)) = (record_name_node, record_def_node) {
+            push_java_symbol(
+                &mut symbols,
+                source,
+                lang,
+                name_node,
+                def_node,
+                SymbolKind::Struct,
+            );
+        }
+
+        if let (Some(name_node), Some(def_node)) = (enum_name_node, enum_def_node) {
+            push_java_symbol(
+                &mut symbols,
+                source,
+                lang,
+                name_node,
+                def_node,
+                SymbolKind::Enum,
+            );
+        }
+
+        if let (Some(name_node), Some(def_node)) = (method_name_node, method_def_node) {
+            push_java_symbol(
+                &mut symbols,
+                source,
+                lang,
+                name_node,
+                def_node,
+                SymbolKind::Method,
+            );
+        }
+
+        if let (Some(name_node), Some(def_node)) = (constructor_name_node, constructor_def_node) {
+            push_java_symbol(
+                &mut symbols,
+                source,
+                lang,
+                name_node,
+                def_node,
+                SymbolKind::Method,
+            );
+        }
+
+        if let (Some(name_node), Some(def_node)) = (field_name_node, field_def_node) {
+            push_java_symbol(
+                &mut symbols,
+                source,
+                lang,
+                name_node,
+                def_node,
+                SymbolKind::Variable,
+            );
+        }
+    }
+
+    dedup_symbols(&mut symbols);
+    Ok(symbols)
 }
 
 fn cpp_parent_scope_chain(node: &Node, source: &str) -> Vec<String> {
@@ -4556,6 +4785,11 @@ mod tests {
     }
 
     #[test]
+    fn detect_java() {
+        assert_eq!(detect_language(Path::new("foo.java")), Some(LangId::Java));
+    }
+
+    #[test]
     fn detect_unknown_returns_none() {
         assert_eq!(detect_language(Path::new("foo.txt")), None);
     }
@@ -5421,10 +5655,30 @@ mod tests {
         }
     }
 
+    #[test]
+    fn java_extracts_core_symbols() {
+        let provider = TreeSitterProvider::new();
+        let symbols = provider.list_symbols(&fixture_path("sample.java")).unwrap();
+        let find = |name: &str| symbols.iter().find(|symbol| symbol.name == name).unwrap();
+
+        assert_eq!(find("SampleService").kind, SymbolKind::Class);
+        assert_eq!(find("SampleInput").kind, SymbolKind::Interface);
+        assert_eq!(find("SampleResult").kind, SymbolKind::Struct);
+        assert_eq!(find("SampleStatus").kind, SymbolKind::Enum);
+        assert_eq!(find("createResult").kind, SymbolKind::Method);
+        assert_eq!(find("hasText").kind, SymbolKind::Method);
+        assert_eq!(find("DEFAULT_LABEL").kind, SymbolKind::Variable);
+        assert_eq!(find("createResult").scope_chain, vec!["SampleService"]);
+        assert_eq!(
+            find("createResult").parent.as_deref(),
+            Some("SampleService")
+        );
+    }
+
     // --- Cross-language ---
 
     #[test]
-    fn cross_language_all_six_produce_symbols() {
+    fn cross_language_core_fixtures_produce_symbols() {
         let provider = TreeSitterProvider::new();
 
         let fixtures = [
@@ -5434,6 +5688,7 @@ mod tests {
             ("sample.py", "Python"),
             ("sample.rs", "Rust"),
             ("sample.go", "Go"),
+            ("sample.java", "Java"),
         ];
 
         for (fixture, lang) in &fixtures {
