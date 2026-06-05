@@ -23,6 +23,10 @@ use crate::symbols::SymbolKind;
 
 const DEFAULT_SOFT_DEADLINE: Duration = Duration::from_secs(1);
 
+#[cfg(test)]
+static CALLGRAPH_SNAPSHOT_BUILD_COUNT: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
 type WaiterTx = Sender<JobOutcome>;
 
 #[derive(Clone)]
@@ -692,6 +696,10 @@ impl InspectManager {
             }
         }
 
+        let scan_covers_all_current_files = scan_by_relative.len() == current_by_relative.len()
+            && current_by_relative
+                .keys()
+                .all(|relative| scan_by_relative.contains_key(relative));
         let mut scan_files = scan_by_relative.into_values().collect::<Vec<_>>();
         if !scan_files.is_empty() {
             let mut scan_job = job.clone();
@@ -761,7 +769,9 @@ impl InspectManager {
             });
         }
 
-        if category_contributions_depend_on_entry_points(job.category) {
+        if category_contributions_depend_on_entry_points(job.category)
+            && !scan_covers_all_current_files
+        {
             // Manifest edits can change entry/public roots without touching any
             // source file. Dead-code and unused-export file contributions embed
             // those roots, so an aggregate hash miss for these categories must
@@ -1160,6 +1170,9 @@ fn build_tier2_callgraph_snapshot(
     project_root: &Path,
     max_callgraph_files: usize,
 ) -> Option<Arc<CallgraphSnapshot>> {
+    #[cfg(test)]
+    CALLGRAPH_SNAPSHOT_BUILD_COUNT.fetch_add(1, Ordering::Relaxed);
+
     let started = Instant::now();
     let mut graph = CallGraph::new(project_root.to_path_buf());
     let graph_files = graph.project_files().to_vec();
@@ -2040,6 +2053,9 @@ fn normalize_scope_root(path: &Path) -> PathBuf {
 #[cfg(test)]
 mod guard_tests {
     use super::*;
+    use crate::config::Config;
+    use crate::parser::SymbolCache;
+    use std::sync::RwLock;
 
     fn write_ts_project(file_count: usize) -> tempfile::TempDir {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -2074,6 +2090,34 @@ mod guard_tests {
         assert!(
             snapshot.is_some(),
             "3 files with max=5000 must build the snapshot"
+        );
+    }
+
+    #[test]
+    fn cold_dead_code_reuse_builds_callgraph_snapshot_once() {
+        let dir = write_ts_project(3);
+        let inspect_dir = dir.path().join(".aft").join("inspect");
+        let config = Config {
+            project_root: Some(dir.path().to_path_buf()),
+            max_callgraph_files: 5000,
+            ..Config::default()
+        };
+        let snapshot = InspectSnapshot::new(
+            dir.path().to_path_buf(),
+            inspect_dir,
+            Arc::new(config),
+            Arc::new(RwLock::new(SymbolCache::new())),
+        );
+        let manager = InspectManager::new();
+
+        CALLGRAPH_SNAPSHOT_BUILD_COUNT.store(0, Ordering::Relaxed);
+        let result = manager.tier2_run_with_reuse_result(snapshot, InspectCategory::DeadCode, None);
+
+        assert!(result.outcome.is_ok(), "dead_code scan must succeed");
+        assert_eq!(
+            CALLGRAPH_SNAPSHOT_BUILD_COUNT.load(Ordering::Relaxed),
+            1,
+            "cold cache already scans every current file; it must not rebuild the callgraph snapshot for a redundant full rescan"
         );
     }
 }
