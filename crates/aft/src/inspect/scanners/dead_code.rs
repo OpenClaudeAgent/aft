@@ -1625,6 +1625,7 @@ fn supports_type_refs(lang: LangId) -> bool {
             | LangId::Python
             | LangId::Rust
             | LangId::Go
+            | LangId::Java
     )
 }
 

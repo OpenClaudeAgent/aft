@@ -380,6 +380,19 @@ fn is_type_context_node(lang: LangId, kind: &str) -> bool {
                 | "channel_type"
                 | "function_type"
         ),
+        LangId::Java => matches!(
+            kind,
+            "superclass"
+                | "super_interfaces"
+                | "field_declaration"
+                | "formal_parameter"
+                | "local_variable_declaration"
+                | "method_declaration"
+                | "generic_type"
+                | "type_arguments"
+                | "object_creation_expression"
+                | "array_type"
+        ),
         _ => false,
     }
 }
@@ -432,7 +445,7 @@ fn is_type_reference_identifier(lang: LangId, kind: &str) -> bool {
     match lang {
         LangId::TypeScript | LangId::Tsx => matches!(kind, "type_identifier" | "identifier"),
         LangId::Python => kind == "identifier",
-        LangId::Rust | LangId::Go => kind == "type_identifier",
+        LangId::Rust | LangId::Go | LangId::Java => kind == "type_identifier",
         _ => false,
     }
 }
@@ -570,6 +583,15 @@ mod tests {
         parser.parse(source, None).expect("parse deep source")
     }
 
+    fn parse_java(source: &str) -> tree_sitter::Tree {
+        let grammar = grammar_for(LangId::Java);
+        let mut parser = tree_sitter::Parser::new();
+        parser
+            .set_language(&grammar)
+            .expect("java grammar should initialize");
+        parser.parse(source, None).expect("parse java source")
+    }
+
     fn deeply_nested_calls(depth: usize) -> String {
         let mut source = String::with_capacity(depth * 3 + 32);
         source.push_str("const x = ");
@@ -651,5 +673,42 @@ mod tests {
             .expect("spawn bounded-stack worker")
             .join()
             .expect("deep type-reference walk must not overflow the bounded stack");
+    }
+
+    #[test]
+    fn extract_type_references_collects_java_type_contexts() {
+        let source = r#"
+            package demo;
+
+            import java.util.List;
+
+            class Controller extends BaseController implements RouteHandler {
+                private final UserRepository repository;
+
+                Response<UserDto> handle(Request<UserId> request) {
+                    User entity = new User(request.id());
+                    return Mapper.toResponse(entity);
+                }
+            }
+        "#;
+        let tree = parse_java(source);
+
+        let refs = extract_type_references(source, tree.root_node(), LangId::Java);
+
+        for expected in [
+            "BaseController",
+            "RouteHandler",
+            "UserRepository",
+            "Response",
+            "UserDto",
+            "Request",
+            "UserId",
+            "User",
+        ] {
+            assert!(refs.contains(expected), "missing {expected}: {refs:?}");
+        }
+        assert!(!refs.contains("repository"));
+        assert!(!refs.contains("entity"));
+        assert!(!refs.contains("Mapper"));
     }
 }
