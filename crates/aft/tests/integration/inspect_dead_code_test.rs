@@ -344,6 +344,36 @@ fn inspect_dead_code_reports_unreachable_cycle_exports() {
 }
 
 #[test]
+fn inspect_dead_code_does_not_keep_ambiguous_same_name_type_exports_live() {
+    let (_temp_dir, root, paths) = fixture_project(&[
+        ("src/live.ts", "export interface User { id: string; }\n"),
+        ("src/dead.ts", "export interface User { id: string; }\n"),
+        (
+            "src/consumer.ts",
+            "import type { User } from './live';\nexport function main() { return 1; }\ntype CurrentUser = User;\n",
+        ),
+    ]);
+    let graph = snapshot(
+        paths.clone(),
+        vec![
+            export(&root, "src/live.ts", "User", "interface", 1),
+            export(&root, "src/dead.ts", "User", "interface", 1),
+            export(&root, "src/consumer.ts", "main", "function", 2),
+        ],
+        Vec::new(),
+        vec![root.join("src/consumer.ts")],
+    );
+
+    let success = scan(job(&root, paths, Some(graph)));
+
+    assert_eq!(success.aggregate["count"], 1, "{:#}", success.aggregate);
+    assert_eq!(
+        success.aggregate["items"][0],
+        json!({"file": "src/dead.ts", "symbol": "User", "kind": "interface", "line": 1})
+    );
+}
+
+#[test]
 fn inspect_dead_code_does_not_report_entry_point_exports() {
     let (_temp_dir, root, paths) =
         fixture_project(&[("src/main.ts", "export function main() {}\n")]);

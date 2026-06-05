@@ -309,6 +309,7 @@ pub(crate) fn aggregate_dead_code_contributions_with_limit(
     let dispatched_method_names = collect_dispatched_method_names(&parsed);
     let reachable = reachable_exports(&parsed, &edges_by_source, &dispatched_method_names);
     let referenced_type_names = collect_referenced_type_names(&parsed);
+    let type_like_export_name_counts = type_like_export_name_counts(&parsed);
 
     let mut by_language: BTreeMap<String, usize> = BTreeMap::new();
     let mut count = 0usize;
@@ -334,6 +335,11 @@ pub(crate) fn aggregate_dead_code_contributions_with_limit(
 
             if (export.is_type_like || is_type_like_kind(&export.kind))
                 && referenced_type_names.contains(symbol_liveness_name(&export.symbol))
+                && type_like_export_name_counts
+                    .get(symbol_liveness_name(&export.symbol))
+                    .copied()
+                    .unwrap_or_default()
+                    == 1
             {
                 continue;
             }
@@ -419,6 +425,20 @@ fn collect_referenced_type_names(contributions: &[DeadCodeContribution]) -> BTre
         .iter()
         .flat_map(|contribution| contribution.type_ref_names.iter().cloned())
         .collect()
+}
+
+fn type_like_export_name_counts(contributions: &[DeadCodeContribution]) -> BTreeMap<String, usize> {
+    let mut counts = BTreeMap::new();
+    for contribution in contributions {
+        for export in &contribution.exports {
+            if export.is_type_like || is_type_like_kind(&export.kind) {
+                *counts
+                    .entry(symbol_liveness_name(&export.symbol).to_string())
+                    .or_default() += 1;
+            }
+        }
+    }
+    counts
 }
 
 fn reachable_exports(
