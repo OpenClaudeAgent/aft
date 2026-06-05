@@ -424,6 +424,9 @@ impl InspectManager {
             .lock()
             .map(|guard| guard.contains_key(&key))
             .unwrap_or(false);
+        if in_flight {
+            return JobOutcome::Pending { in_flight };
+        }
         let cache = match InspectCache::open_readonly(
             snapshot.inspect_dir.clone(),
             snapshot.project_root.clone(),
