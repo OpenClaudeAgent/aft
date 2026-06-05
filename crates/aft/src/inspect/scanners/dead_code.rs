@@ -1437,7 +1437,7 @@ fn symbol_liveness_name(symbol: &str) -> &str {
 fn is_type_like_kind(kind: &str) -> bool {
     matches!(
         kind,
-        "struct" | "enum" | "trait" | "type" | "type_alias" | "interface"
+        "class" | "struct" | "enum" | "trait" | "type" | "type_alias" | "interface"
     )
 }
 

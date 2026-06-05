@@ -374,6 +374,27 @@ fn inspect_dead_code_does_not_keep_ambiguous_same_name_type_exports_live() {
 }
 
 #[test]
+fn inspect_dead_code_keeps_class_export_live_when_used_as_type() {
+    let (_temp_dir, root, paths) = fixture_project(&[(
+        "src/user.ts",
+        "export class User { id = ''; }\nexport function main(user: User) { return user.id; }\n",
+    )]);
+    let graph = snapshot(
+        paths.clone(),
+        vec![
+            export(&root, "src/user.ts", "User", "class", 1),
+            export(&root, "src/user.ts", "main", "function", 2),
+        ],
+        Vec::new(),
+        vec![root.join("src/user.ts")],
+    );
+
+    let success = scan(job(&root, paths, Some(graph)));
+
+    assert_eq!(success.aggregate["count"], 0, "{:#}", success.aggregate);
+}
+
+#[test]
 fn inspect_dead_code_does_not_report_entry_point_exports() {
     let (_temp_dir, root, paths) =
         fixture_project(&[("src/main.ts", "export function main() {}\n")]);
@@ -975,7 +996,7 @@ fn inspect_dead_code_contribution_shape_matches_contract() {
         json!({
             "file": "src/foo.ts",
             "exports": [
-                {"symbol": "Foo", "kind": "class", "line": 1, "is_entry_point": false},
+                {"symbol": "Foo", "kind": "class", "line": 1, "is_entry_point": false, "is_type_like": true},
                 {"symbol": "helper", "kind": "function", "line": 2, "is_entry_point": false}
             ],
             "internal_calls": [
