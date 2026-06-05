@@ -5,7 +5,7 @@
 
 use std::collections::BTreeSet;
 
-use crate::parser::LangId;
+use crate::parser::{node_text, LangId};
 
 // Defensive recursion bound for AST walkers. Hand-written code nests only tens
 // of levels deep, but minified bundles, generated code, and very long
@@ -259,6 +259,189 @@ pub fn extract_type_references(
     lang: LangId,
 ) -> BTreeSet<String> {
     extract_type_references_in_range(source, root, 0, source.len(), lang)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct ReceiverTypeHint {
+    pub receiver: String,
+    pub type_name: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct ReceiverMethodCall {
+    pub caller_symbol: String,
+    pub receiver: String,
+    pub method_name: String,
+    pub line: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TypedDispatchHints {
+    pub receiver_types: Vec<ReceiverTypeHint>,
+    pub method_calls: Vec<ReceiverMethodCall>,
+}
+
+pub fn extract_typed_dispatch_hints(
+    source: &str,
+    root: tree_sitter::Node,
+    lang: LangId,
+) -> TypedDispatchHints {
+    let mut hints = TypedDispatchHints {
+        receiver_types: Vec::new(),
+        method_calls: Vec::new(),
+    };
+    collect_typed_dispatch_hints(root, source, lang, None, &mut hints, 0);
+    hints.receiver_types.sort();
+    hints.receiver_types.dedup();
+    hints.method_calls.sort();
+    hints.method_calls.dedup();
+    hints
+}
+
+fn collect_typed_dispatch_hints(
+    node: tree_sitter::Node,
+    source: &str,
+    lang: LangId,
+    caller_symbol: Option<&str>,
+    hints: &mut TypedDispatchHints,
+    depth: u32,
+) {
+    if depth >= MAX_AST_WALK_DEPTH {
+        return;
+    }
+
+    let current_caller = typed_dispatch_caller_name(node, source, lang).or(caller_symbol);
+
+    if let Some(hint) = receiver_type_hint(node, source, lang) {
+        hints.receiver_types.push(hint);
+    }
+
+    if let Some(caller) = current_caller {
+        if let Some((receiver, method_name)) = receiver_method_call(node, source, lang) {
+            hints.method_calls.push(ReceiverMethodCall {
+                caller_symbol: caller.to_string(),
+                receiver,
+                method_name,
+                line: node.start_position().row as u32 + 1,
+            });
+        }
+    }
+
+    let mut cursor = node.walk();
+    if cursor.goto_first_child() {
+        loop {
+            collect_typed_dispatch_hints(
+                cursor.node(),
+                source,
+                lang,
+                current_caller,
+                hints,
+                depth + 1,
+            );
+            if !cursor.goto_next_sibling() {
+                break;
+            }
+        }
+    }
+}
+
+fn typed_dispatch_caller_name<'a>(
+    node: tree_sitter::Node,
+    source: &'a str,
+    lang: LangId,
+) -> Option<&'a str> {
+    match lang {
+        LangId::TypeScript | LangId::Tsx | LangId::JavaScript => match node.kind() {
+            "function_declaration" | "method_definition" => node
+                .child_by_field_name("name")
+                .map(|name| node_text(source, &name).trim()),
+            _ => None,
+        },
+        LangId::Java => match node.kind() {
+            "method_declaration" => node
+                .child_by_field_name("name")
+                .map(|name| node_text(source, &name).trim()),
+            _ => None,
+        },
+        _ => None,
+    }
+    .filter(|name| !name.is_empty())
+}
+
+fn receiver_type_hint(
+    node: tree_sitter::Node,
+    source: &str,
+    lang: LangId,
+) -> Option<ReceiverTypeHint> {
+    match lang {
+        LangId::TypeScript | LangId::Tsx => ts_receiver_type_hint(node, source),
+        LangId::Java => java_receiver_type_hint(node, source),
+        _ => None,
+    }
+}
+
+fn ts_receiver_type_hint(node: tree_sitter::Node, source: &str) -> Option<ReceiverTypeHint> {
+    if !matches!(node.kind(), "required_parameter" | "optional_parameter") {
+        return None;
+    }
+    let name = node.child_by_field_name("pattern")?;
+    let type_node = node.child_by_field_name("type")?;
+    let receiver = node_text(source, &name).trim();
+    let type_name = first_type_name(node_text(source, &type_node))?;
+    (!receiver.is_empty()).then(|| ReceiverTypeHint {
+        receiver: receiver.to_string(),
+        type_name,
+    })
+}
+
+fn java_receiver_type_hint(node: tree_sitter::Node, source: &str) -> Option<ReceiverTypeHint> {
+    if node.kind() != "formal_parameter" {
+        return None;
+    }
+    let name = node.child_by_field_name("name")?;
+    let type_node = node.child_by_field_name("type")?;
+    let receiver = node_text(source, &name).trim();
+    let type_name = first_type_name(node_text(source, &type_node))?;
+    (!receiver.is_empty()).then(|| ReceiverTypeHint {
+        receiver: receiver.to_string(),
+        type_name,
+    })
+}
+
+fn receiver_method_call(
+    node: tree_sitter::Node,
+    source: &str,
+    lang: LangId,
+) -> Option<(String, String)> {
+    if !call_node_kinds(lang).contains(&node.kind()) {
+        return None;
+    }
+    if lang == LangId::Java && node.kind() == "method_invocation" {
+        let receiver = node.child_by_field_name("object")?;
+        let method = node.child_by_field_name("name")?;
+        let receiver = node_text(source, &receiver).trim();
+        let method = node_text(source, &method).trim();
+        if receiver.is_empty() || method.is_empty() {
+            return None;
+        }
+        return Some((receiver.to_string(), method.to_string()));
+    }
+    let full = extract_full_callee(&node, source)?;
+    let (receiver, method) = full.rsplit_once('.')?;
+    let receiver = receiver.trim();
+    let method = method.trim();
+    if receiver.is_empty() || method.is_empty() || method.contains('(') {
+        return None;
+    }
+    Some((receiver.to_string(), method.to_string()))
+}
+
+fn first_type_name(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().trim_start_matches(':').trim();
+    let token = trimmed
+        .split(|ch: char| !matches!(ch, '_' | '$') && !ch.is_ascii_alphanumeric())
+        .find(|part| !part.is_empty())?;
+    Some(token.to_string())
 }
 
 fn collect_type_references(
@@ -710,5 +893,53 @@ mod tests {
         assert!(!refs.contains("repository"));
         assert!(!refs.contains("entity"));
         assert!(!refs.contains("Mapper"));
+    }
+
+    #[test]
+    fn extract_typed_dispatch_hints_collects_typescript_receiver_calls() {
+        let source = r#"
+            export function main(registry: LiveRegistry) {
+                registry.handle();
+            }
+        "#;
+        let tree = parse_typescript(source);
+
+        let hints = extract_typed_dispatch_hints(source, tree.root_node(), LangId::TypeScript);
+
+        assert!(hints.receiver_types.contains(&ReceiverTypeHint {
+            receiver: "registry".to_string(),
+            type_name: "LiveRegistry".to_string(),
+        }));
+        assert!(hints.method_calls.contains(&ReceiverMethodCall {
+            caller_symbol: "main".to_string(),
+            receiver: "registry".to_string(),
+            method_name: "handle".to_string(),
+            line: 3,
+        }));
+    }
+
+    #[test]
+    fn extract_typed_dispatch_hints_collects_java_receiver_calls() {
+        let source = r#"
+            class Controller {
+                void main(LiveRegistry registry) {
+                    registry.handle();
+                }
+            }
+        "#;
+        let tree = parse_java(source);
+
+        let hints = extract_typed_dispatch_hints(source, tree.root_node(), LangId::Java);
+
+        assert!(hints.receiver_types.contains(&ReceiverTypeHint {
+            receiver: "registry".to_string(),
+            type_name: "LiveRegistry".to_string(),
+        }));
+        assert!(hints.method_calls.contains(&ReceiverMethodCall {
+            caller_symbol: "main".to_string(),
+            receiver: "registry".to_string(),
+            method_name: "handle".to_string(),
+            line: 4,
+        }));
     }
 }

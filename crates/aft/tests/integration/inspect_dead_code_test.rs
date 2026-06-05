@@ -235,6 +235,38 @@ fn inspect_dead_code_keeps_same_name_exports_distinct() {
 }
 
 #[test]
+fn inspect_dead_code_uses_typed_dispatch_to_keep_only_matching_method_live() {
+    let (_temp_dir, root, paths) = fixture_project(&[
+        (
+            "src/live.ts",
+            "export function main(registry: LiveRegistry) { return registry.handle(); }\nexport class LiveRegistry { handle() { return 1; } }\n",
+        ),
+        (
+            "src/dead.ts",
+            "export class DeadRegistry { handle() { return 2; } }\n",
+        ),
+    ]);
+    let graph = snapshot(
+        paths.clone(),
+        vec![
+            export(&root, "src/live.ts", "main", "function", 1),
+            export(&root, "src/live.ts", "LiveRegistry.handle", "method", 2),
+            export(&root, "src/dead.ts", "DeadRegistry.handle", "method", 1),
+        ],
+        vec![outbound(&root, "src/live.ts", "main", "registry.handle", 1)],
+        vec![root.join("src/live.ts")],
+    );
+
+    let success = scan(job(&root, paths, Some(graph)));
+
+    assert_eq!(success.aggregate["count"], 1, "{:#}", success.aggregate);
+    assert_eq!(
+        success.aggregate["items"][0],
+        json!({"file": "src/dead.ts", "symbol": "DeadRegistry.handle", "kind": "method", "line": 1})
+    );
+}
+
+#[test]
 fn inspect_dead_code_attributes_calls_to_recorded_caller_symbol() {
     let (_temp_dir, root, paths) = fixture_project(&[
         (
