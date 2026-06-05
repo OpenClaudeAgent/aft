@@ -62,6 +62,7 @@ impl EntryPointSet {
 struct ManifestPaths {
     cargo_tomls: Vec<PathBuf>,
     package_jsons: Vec<PathBuf>,
+    jvm_manifests: Vec<PathBuf>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -75,7 +76,9 @@ pub(crate) fn resolve_entry_points(project_root: &Path) -> EntryPointSet {
     let mut manifests = ManifestPaths::default();
     collect_manifests(&project_root, &mut manifests);
 
-    let manifest_found = !manifests.cargo_tomls.is_empty() || !manifests.package_jsons.is_empty();
+    let manifest_found = !manifests.cargo_tomls.is_empty()
+        || !manifests.package_jsons.is_empty()
+        || !manifests.jvm_manifests.is_empty();
     let mut entry_points = EntryPointSet::default();
 
     for manifest in manifests.cargo_tomls {
@@ -83,6 +86,9 @@ pub(crate) fn resolve_entry_points(project_root: &Path) -> EntryPointSet {
     }
     for manifest in manifests.package_jsons {
         collect_package_manifest_entry_points(&manifest, &mut entry_points);
+    }
+    for manifest in manifests.jvm_manifests {
+        collect_jvm_manifest_entry_points(&manifest, &mut entry_points);
     }
 
     // A manifest can be present without declaring any runnable or public root
@@ -103,6 +109,7 @@ pub(crate) fn collect_entry_point_manifests(project_root: &Path) -> Vec<PathBuf>
 
     let mut paths = manifests.cargo_tomls;
     paths.extend(manifests.package_jsons);
+    paths.extend(manifests.jvm_manifests);
     paths.sort();
     paths.dedup();
     paths
@@ -113,6 +120,9 @@ fn collect_manifests(project_root: &Path, manifests: &mut ManifestPaths) {
         match path.file_name().and_then(|name| name.to_str()) {
             Some("Cargo.toml") => manifests.cargo_tomls.push(path),
             Some("package.json") => manifests.package_jsons.push(path),
+            Some("pom.xml" | "build.gradle" | "build.gradle.kts") => {
+                manifests.jvm_manifests.push(path)
+            }
             _ => {}
         }
     }
@@ -121,6 +131,8 @@ fn collect_manifests(project_root: &Path, manifests: &mut ManifestPaths) {
     manifests.cargo_tomls.dedup();
     manifests.package_jsons.sort();
     manifests.package_jsons.dedup();
+    manifests.jvm_manifests.sort();
+    manifests.jvm_manifests.dedup();
 }
 
 fn entry_point_walk_files(project_root: &Path) -> Vec<PathBuf> {
@@ -382,6 +394,100 @@ fn collect_script_entry_points(
             insert_resolved_entry_point(entry_points, &candidate, EntryPointKind::LivenessRoot);
         }
     }
+}
+
+fn collect_jvm_manifest_entry_points(manifest: &Path, entry_points: &mut EntryPointSet) {
+    let package_dir = manifest.parent().unwrap_or_else(|| Path::new("."));
+    if manifest.file_name().and_then(|name| name.to_str()) == Some("pom.xml") {
+        for source_dir in maven_source_directories(manifest) {
+            collect_jvm_main_sources(&package_dir.join(source_dir), entry_points);
+        }
+        if package_dir.join("src").is_dir() {
+            collect_jvm_main_sources(&package_dir.join("src"), entry_points);
+        }
+    }
+
+    for source_root in ["java", "kotlin", "scala", "groovy"] {
+        collect_jvm_main_sources(
+            &package_dir.join("src/main").join(source_root),
+            entry_points,
+        );
+    }
+}
+
+fn maven_source_directories(manifest: &Path) -> BTreeSet<String> {
+    let Ok(source) = fs::read_to_string(manifest) else {
+        return BTreeSet::new();
+    };
+
+    let mut dirs = BTreeSet::new();
+    for tag in ["sourceDirectory", "compileSourceRoot"] {
+        let open = format!("<{tag}>");
+        let close = format!("</{tag}>");
+        let mut rest = source.as_str();
+        while let Some(start) = rest.find(&open) {
+            rest = &rest[start + open.len()..];
+            let Some(end) = rest.find(&close) else {
+                break;
+            };
+            let dir = rest[..end]
+                .trim()
+                .replace("${project.basedir}/", "")
+                .replace("${basedir}/", "");
+            if !dir.is_empty() && !dir.starts_with('$') && !Path::new(&dir).is_absolute() {
+                dirs.insert(dir);
+            }
+            rest = &rest[end + close.len()..];
+        }
+    }
+    collect_maven_dir_attributes(&source, &mut dirs);
+    dirs
+}
+
+fn collect_maven_dir_attributes(source: &str, dirs: &mut BTreeSet<String>) {
+    let mut rest = source;
+    while let Some(start) = rest.find("dir=\"") {
+        rest = &rest[start + 5..];
+        let Some(end) = rest.find('"') else {
+            break;
+        };
+        let dir = rest[..end].trim();
+        if is_local_production_source_dir(dir) {
+            dirs.insert(dir.to_string());
+        }
+        rest = &rest[end + 1..];
+    }
+}
+
+fn is_local_production_source_dir(dir: &str) -> bool {
+    !dir.is_empty()
+        && !dir.starts_with('$')
+        && !Path::new(dir).is_absolute()
+        && !dir
+            .split(['/', '\\'])
+            .any(|segment| segment.starts_with("test"))
+}
+
+fn collect_jvm_main_sources(source_dir: &Path, entry_points: &mut EntryPointSet) {
+    let Ok(entries) = fs::read_dir(source_dir) else {
+        return;
+    };
+
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            collect_jvm_main_sources(&path, entry_points);
+        } else if is_jvm_source_file(&path) {
+            insert_existing_entry_point(entry_points, &path, EntryPointKind::PublicApi);
+        }
+    }
+}
+
+fn is_jvm_source_file(path: &Path) -> bool {
+    matches!(
+        path.extension().and_then(|extension| extension.to_str()),
+        Some("java" | "kt" | "kts" | "scala" | "groovy")
+    )
 }
 
 fn collect_json_entry_strings(value: &Value, entries: &mut BTreeSet<String>) {
@@ -832,6 +938,108 @@ mod tests {
         assert!(
             entry_points.is_public_api_file(&root.join("src/index.ts")),
             "src/index.ts should be recognized as public-API via dist->src remap"
+        );
+    }
+
+    #[test]
+    fn gradle_java_main_sources_are_public_api_entries() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let root = temp.path();
+        std::fs::create_dir_all(root.join("src/main/java/com/example")).unwrap();
+        std::fs::create_dir_all(root.join("src/test/java/com/example")).unwrap();
+        std::fs::write(root.join("settings.gradle"), "rootProject.name = 'demo'\n").unwrap();
+        std::fs::write(root.join("build.gradle"), "plugins { id 'java-library' }\n").unwrap();
+        std::fs::write(
+            root.join("src/main/java/com/example/PublicApi.java"),
+            "package com.example; public class PublicApi {}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("src/test/java/com/example/PublicApiTest.java"),
+            "package com.example; public class PublicApiTest {}\n",
+        )
+        .unwrap();
+
+        let entry_points = resolve_entry_points(root);
+        assert!(
+            entry_points.is_public_api_file(&root.join("src/main/java/com/example/PublicApi.java"))
+        );
+        assert!(!entry_points
+            .is_public_api_file(&root.join("src/test/java/com/example/PublicApiTest.java")));
+    }
+
+    #[test]
+    fn maven_module_src_directory_is_public_api_entry() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let root = temp.path();
+        std::fs::create_dir_all(root.join("src/com/example")).unwrap();
+        std::fs::create_dir_all(root.join("test/com/example")).unwrap();
+        std::fs::write(
+            root.join("pom.xml"),
+            r#"<project>
+  <modelVersion>4.0.0</modelVersion>
+  <artifactId>demo</artifactId>
+  <build><sourceDirectory>src</sourceDirectory></build>
+</project>
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("src/com/example/PublicApi.java"),
+            "package com.example; public class PublicApi {}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("test/com/example/PublicApiTest.java"),
+            "package com.example; public class PublicApiTest {}\n",
+        )
+        .unwrap();
+
+        let entry_points = resolve_entry_points(root);
+        assert!(entry_points.is_public_api_file(&root.join("src/com/example/PublicApi.java")));
+        assert!(!entry_points.is_public_api_file(&root.join("test/com/example/PublicApiTest.java")));
+    }
+
+    #[test]
+    fn maven_relative_fileset_source_dir_is_public_api_entry() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let root = temp.path();
+        std::fs::create_dir_all(root.join("src-super/com/example")).unwrap();
+        std::fs::create_dir_all(root.join("test-super/com/example")).unwrap();
+        std::fs::write(
+            root.join("pom.xml"),
+            r#"<project>
+  <modelVersion>4.0.0</modelVersion>
+  <artifactId>demo</artifactId>
+  <build>
+    <plugins>
+      <plugin>
+        <configuration>
+          <fileset dir="src-super" />
+          <fileset dir="test-super" />
+        </configuration>
+      </plugin>
+    </plugins>
+  </build>
+</project>
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("src-super/com/example/WebApi.java"),
+            "package com.example; public class WebApi {}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("test-super/com/example/WebApiTest.java"),
+            "package com.example; public class WebApiTest {}\n",
+        )
+        .unwrap();
+
+        let entry_points = resolve_entry_points(root);
+        assert!(entry_points.is_public_api_file(&root.join("src-super/com/example/WebApi.java")));
+        assert!(
+            !entry_points.is_public_api_file(&root.join("test-super/com/example/WebApiTest.java"))
         );
     }
 

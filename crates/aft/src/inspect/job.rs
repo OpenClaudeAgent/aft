@@ -542,6 +542,7 @@ pub(crate) fn is_test_support_file(relative_path: &str) -> bool {
                 | "__fixtures__"
                 | "testdata"
                 | "test-data"
+                | "test-super"
                 | "__mocks__"
                 | "__snapshots__"
                 | "corpora"
@@ -581,6 +582,9 @@ mod test_support_tests {
         assert!(is_test_support_file("src/__mocks__/fs.ts"));
         assert!(is_test_support_file("src/__snapshots__/render.snap"));
         assert!(is_test_support_file("internal/testdata/golden.json"));
+        assert!(is_test_support_file(
+            "guava-gwt/test-super/com/example/Platform.java"
+        ));
         // Windows-style separators normalize.
         assert!(is_test_support_file("crates\\aft\\tests\\fixtures\\x.rs"));
     }
@@ -597,6 +601,9 @@ mod test_support_tests {
             "crates/aft/tests/integration/main.rs"
         ));
         // Substring of a segment must not match (only whole segments).
+        assert!(!is_test_support_file(
+            "guava-testlib/src/com/example/Tester.java"
+        ));
         assert!(!is_test_support_file("src/fixturesHelper.ts"));
         assert!(!is_test_support_file("src/my_corpora_loader.rs"));
     }
