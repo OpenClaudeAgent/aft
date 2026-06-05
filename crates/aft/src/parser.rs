@@ -1467,6 +1467,14 @@ pub(crate) fn node_text<'a>(source: &'a str, node: &Node) -> &'a str {
 }
 
 fn lexical_declaration_has_function_value(node: &Node) -> bool {
+    lexical_declaration_has_function_value_at_depth(node, 0)
+}
+
+fn lexical_declaration_has_function_value_at_depth(node: &Node, depth: u32) -> bool {
+    if depth >= crate::calls::MAX_AST_WALK_DEPTH {
+        return false;
+    }
+
     let mut cursor = node.walk();
     if !cursor.goto_first_child() {
         return false;
@@ -1481,7 +1489,7 @@ fn lexical_declaration_has_function_value(node: &Node) -> bool {
             return true;
         }
 
-        if lexical_declaration_has_function_value(&child) {
+        if lexical_declaration_has_function_value_at_depth(&child, depth + 1) {
             return true;
         }
 
@@ -1531,13 +1539,22 @@ fn is_exported(node: &Node, export_ranges: &[std::ops::Range<usize>]) -> bool {
 
 fn collect_exported_symbol_names(source: &str, root: &Node) -> HashSet<String> {
     let mut exported = HashSet::new();
-    collect_exported_symbol_names_inner(source, root, &mut exported);
+    collect_exported_symbol_names_inner(source, root, &mut exported, 0);
     exported
 }
 
-fn collect_exported_symbol_names_inner(source: &str, node: &Node, exported: &mut HashSet<String>) {
+fn collect_exported_symbol_names_inner(
+    source: &str,
+    node: &Node,
+    exported: &mut HashSet<String>,
+    depth: u32,
+) {
     if node.kind() == "export_statement" {
         collect_names_from_export_statement(source, node, exported);
+    }
+
+    if depth >= crate::calls::MAX_AST_WALK_DEPTH {
+        return;
     }
 
     let mut cursor = node.walk();
@@ -1547,7 +1564,7 @@ fn collect_exported_symbol_names_inner(source: &str, node: &Node, exported: &mut
 
     loop {
         let child = cursor.node();
-        collect_exported_symbol_names_inner(source, &child, exported);
+        collect_exported_symbol_names_inner(source, &child, exported, depth + 1);
         if !cursor.goto_next_sibling() {
             break;
         }
@@ -6122,6 +6139,45 @@ mod tests {
             exported: true,
             parent: None,
         }
+    }
+
+    fn parse_typescript_source(source: &str) -> tree_sitter::Tree {
+        let grammar = grammar_for(LangId::TypeScript);
+        let mut parser = tree_sitter::Parser::new();
+        parser
+            .set_language(&grammar)
+            .expect("typescript grammar should initialize");
+        parser.parse(source, None).expect("parse typescript source")
+    }
+
+    fn deeply_nested_exported_object(depth: usize) -> String {
+        let mut source = String::with_capacity(depth * 8 + 64);
+        source.push_str("export const value = ");
+        for _ in 0..depth {
+            source.push_str("{ x: ");
+        }
+        source.push('1');
+        for _ in 0..depth {
+            source.push_str(" }");
+        }
+        source.push_str(";\n");
+        source
+    }
+
+    #[test]
+    fn typescript_symbol_extraction_deep_tree_does_not_overflow_bounded_stack() {
+        let source = deeply_nested_exported_object(6_000);
+        let tree = parse_typescript_source(&source);
+
+        std::thread::Builder::new()
+            .stack_size(2 * 1024 * 1024)
+            .spawn(move || {
+                let _ = extract_symbols_from_tree(&source, &tree, LangId::TypeScript)
+                    .expect("extract symbols from deep source");
+            })
+            .expect("spawn bounded-stack worker")
+            .join()
+            .expect("deep TypeScript symbol extraction must not overflow the bounded stack");
     }
 
     #[test]
