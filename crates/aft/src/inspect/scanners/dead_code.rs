@@ -13,8 +13,8 @@ use crate::calls::extract_type_references;
 use crate::imports::{parse_imports, specifier_imported_name, specifier_local_name};
 use crate::inspect::job::{is_test_support_file, DISPATCHED_CALLEE_SEPARATOR};
 use crate::inspect::{
-    CallgraphOutboundCall, CallgraphSnapshot, FileContribution, InspectCategory, InspectJob,
-    InspectResult, InspectScanSuccess,
+    CallgraphExport, CallgraphOutboundCall, CallgraphSnapshot, FileContribution, InspectCategory,
+    InspectJob, InspectResult, InspectScanSuccess,
 };
 use crate::parser::{detect_language, grammar_for, LangId};
 
@@ -23,6 +23,8 @@ use super::DEFAULT_EXPORT_MARKER_KIND;
 const MAX_DRILL_DOWN_ITEMS: usize = 100;
 
 type ExportNode = (String, String);
+type ExportsByFile<'a> = BTreeMap<String, Vec<&'a CallgraphExport>>;
+type CallsByFile<'a> = BTreeMap<String, Vec<&'a CallgraphOutboundCall>>;
 
 #[derive(Debug, Default)]
 struct ImportedExportLiveness {
@@ -48,6 +50,8 @@ pub fn run_dead_code_scan(job: &InspectJob) -> InspectResult {
         .map(|file| relative_path(&job.project_root, file))
         .collect::<BTreeSet<_>>();
     let public_api_files = collect_public_api_files(&job.project_root);
+    let exports_by_file = exports_by_file(&job.project_root, &snapshot.exported_symbols);
+    let calls_by_file = calls_by_file(&job.project_root, &snapshot.outbound_calls);
     let (exported_symbols_by_file, files_by_exported_symbol, default_export_symbols_by_file) =
         exported_symbol_indexes(job, snapshot);
 
@@ -57,13 +61,14 @@ pub fn run_dead_code_scan(job: &InspectJob) -> InspectResult {
         .map(|file| {
             gather_file_contribution(
                 job,
-                snapshot,
                 file,
                 &exported_symbols_by_file,
                 &files_by_exported_symbol,
                 &default_export_symbols_by_file,
                 &liveness_root_files,
                 &public_api_files,
+                &exports_by_file,
+                &calls_by_file,
             )
         })
         .collect::<Vec<_>>();
@@ -115,23 +120,55 @@ fn exported_symbol_indexes(
     )
 }
 
+fn exports_by_file<'a>(
+    project_root: &Path,
+    exported_symbols: &'a [CallgraphExport],
+) -> ExportsByFile<'a> {
+    let mut by_file = BTreeMap::new();
+    for export in exported_symbols {
+        by_file
+            .entry(relative_path(project_root, &export.file))
+            .or_insert_with(Vec::new)
+            .push(export);
+    }
+    by_file
+}
+
+fn calls_by_file<'a>(
+    project_root: &Path,
+    outbound_calls: &'a [CallgraphOutboundCall],
+) -> CallsByFile<'a> {
+    let mut by_file = BTreeMap::new();
+    for call in outbound_calls {
+        by_file
+            .entry(relative_path(project_root, &call.caller_file))
+            .or_insert_with(Vec::new)
+            .push(call);
+    }
+    by_file
+}
+
 fn gather_file_contribution(
     job: &InspectJob,
-    snapshot: &CallgraphSnapshot,
     file: &Path,
     exported_symbols_by_file: &BTreeMap<String, BTreeSet<String>>,
     files_by_exported_symbol: &BTreeMap<String, BTreeSet<String>>,
     default_export_symbols_by_file: &BTreeMap<String, String>,
     liveness_root_files: &BTreeSet<String>,
     public_api_files: &BTreeSet<String>,
+    exports_by_file: &ExportsByFile<'_>,
+    calls_by_file: &CallsByFile<'_>,
 ) -> FileContribution {
     let file_name = relative_path(&job.project_root, file);
     let is_liveness_root_file = liveness_root_files.contains(&file_name);
     let is_public_api_file = public_api_files.contains(&file_name);
-    let mut exports = snapshot
-        .exported_symbols
+    let file_exports = exports_by_file
+        .get(&file_name)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let mut exports = file_exports
         .iter()
-        .filter(|export| same_file(&job.project_root, &export.file, file))
+        .copied()
         .filter(|export| export.kind != DEFAULT_EXPORT_MARKER_KIND)
         .map(|export| ExportContribution {
             symbol: export.symbol.clone(),
@@ -142,10 +179,13 @@ fn gather_file_contribution(
         })
         .collect::<Vec<_>>();
 
-    let mut internal_calls = snapshot
-        .outbound_calls
+    let file_calls = calls_by_file
+        .get(&file_name)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let mut internal_calls = file_calls
         .iter()
-        .filter(|call| same_file(&job.project_root, &call.caller_file, file))
+        .copied()
         .filter_map(|call| {
             project_internal_call(
                 &job.project_root,
@@ -177,10 +217,9 @@ fn gather_file_contribution(
             && left.line == right.line
     });
 
-    let dispatched_method_names = snapshot
-        .outbound_calls
+    let dispatched_method_names = file_calls
         .iter()
-        .filter(|call| same_file(&job.project_root, &call.caller_file, file))
+        .copied()
         .filter_map(dispatched_method_name_from_call)
         .collect::<BTreeSet<_>>()
         .into_iter()
@@ -1616,10 +1655,6 @@ fn collect_freshness(file: &Path) -> FileFreshness {
     })
 }
 
-fn same_file(project_root: &Path, left: &Path, right: &Path) -> bool {
-    normalize_absolute(project_root, left) == normalize_absolute(project_root, right)
-}
-
 fn relative_path(project_root: &Path, path: &Path) -> String {
     let absolute = if path.is_absolute() {
         path.to_path_buf()
@@ -1632,15 +1667,6 @@ fn relative_path(project_root: &Path, path: &Path) -> String {
         .unwrap_or(normalized.as_path())
         .to_string_lossy()
         .replace('\\', "/")
-}
-
-fn normalize_absolute(project_root: &Path, path: &Path) -> PathBuf {
-    let absolute = if path.is_absolute() {
-        path.to_path_buf()
-    } else {
-        project_root.join(path)
-    };
-    normalize_path(&absolute)
 }
 
 fn normalize_path(path: &Path) -> PathBuf {
