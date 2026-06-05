@@ -20,6 +20,12 @@ struct LanguageFixture {
     kind: &'static str,
 }
 
+struct LanguageSmokeFixture {
+    label: &'static str,
+    relative: &'static str,
+    source: &'static str,
+}
+
 fn fixture_project(files: &[(&str, &str)]) -> (tempfile::TempDir, PathBuf, Vec<PathBuf>) {
     let temp_dir = tempfile::tempdir().expect("tempdir");
     let root = temp_dir.path().join("project");
@@ -38,6 +44,180 @@ fn fixture_project(files: &[(&str, &str)]) -> (tempfile::TempDir, PathBuf, Vec<P
         .collect::<Vec<_>>();
 
     (temp_dir, root, paths)
+}
+
+#[test]
+fn inspect_dead_code_labels_dead_exports_for_detected_language_extensions() {
+    let fixtures = [
+        LanguageSmokeFixture {
+            label: "typescript",
+            relative: "src/sample.ts",
+            source: "export function dead() { return 1; }\n",
+        },
+        LanguageSmokeFixture {
+            label: "typescript",
+            relative: "src/sample.tsx",
+            source: "export function Dead() { return <div />; }\n",
+        },
+        LanguageSmokeFixture {
+            label: "javascript",
+            relative: "src/sample.js",
+            source: "export function dead() { return 1; }\n",
+        },
+        LanguageSmokeFixture {
+            label: "python",
+            relative: "src/sample.py",
+            source: "def dead():\n    return 1\n",
+        },
+        LanguageSmokeFixture {
+            label: "python",
+            relative: "src/sample.pyi",
+            source: "def dead() -> int: ...\n",
+        },
+        LanguageSmokeFixture {
+            label: "rust",
+            relative: "src/sample.rs",
+            source: "pub fn dead() {}\n",
+        },
+        LanguageSmokeFixture {
+            label: "go",
+            relative: "src/sample.go",
+            source: "package sample\n\nfunc dead() int { return 1 }\n",
+        },
+        LanguageSmokeFixture {
+            label: "c",
+            relative: "src/sample.c",
+            source: "int dead(void) { return 1; }\n",
+        },
+        LanguageSmokeFixture {
+            label: "cpp",
+            relative: "src/sample.cpp",
+            source: "int dead() { return 1; }\n",
+        },
+        LanguageSmokeFixture {
+            label: "zig",
+            relative: "src/sample.zig",
+            source: "pub fn dead() i32 { return 1; }\n",
+        },
+        LanguageSmokeFixture {
+            label: "csharp",
+            relative: "src/Sample.cs",
+            source: "class Sample { int Dead() { return 1; } }\n",
+        },
+        LanguageSmokeFixture {
+            label: "bash",
+            relative: "scripts/sample.sh",
+            source: "dead() { echo dead; }\n",
+        },
+        LanguageSmokeFixture {
+            label: "html",
+            relative: "src/sample.html",
+            source: "<section id=\"dead\"></section>\n",
+        },
+        LanguageSmokeFixture {
+            label: "markdown",
+            relative: "docs/sample.md",
+            source: "# Dead\n",
+        },
+        LanguageSmokeFixture {
+            label: "markdown",
+            relative: "docs/sample.mdx",
+            source: "# Dead\n",
+        },
+        LanguageSmokeFixture {
+            label: "solidity",
+            relative: "contracts/Sample.sol",
+            source: "contract Sample { function dead() public {} }\n",
+        },
+        LanguageSmokeFixture {
+            label: "scss",
+            relative: "styles/sample.scss",
+            source: ".dead { color: red; }\n",
+        },
+        LanguageSmokeFixture {
+            label: "vue",
+            relative: "src/Sample.vue",
+            source: "<script setup lang=\"ts\">function dead() { return 1 }</script>\n",
+        },
+        LanguageSmokeFixture {
+            label: "json",
+            relative: "config/sample.json",
+            source: "{\"dead\": true}\n",
+        },
+        LanguageSmokeFixture {
+            label: "json",
+            relative: "config/sample.jsonc",
+            source: "{\"dead\": true}\n",
+        },
+        LanguageSmokeFixture {
+            label: "scala",
+            relative: "src/Sample.scala",
+            source: "object Sample { def dead(): Int = 1 }\n",
+        },
+        LanguageSmokeFixture {
+            label: "java",
+            relative: "src/Sample.java",
+            source: "class Sample { int dead() { return 1; } }\n",
+        },
+        LanguageSmokeFixture {
+            label: "ruby",
+            relative: "src/sample.rb",
+            source: "def dead\n  1\nend\n",
+        },
+        LanguageSmokeFixture {
+            label: "kotlin",
+            relative: "src/Sample.kt",
+            source: "fun dead(): Int = 1\n",
+        },
+        LanguageSmokeFixture {
+            label: "swift",
+            relative: "src/Sample.swift",
+            source: "func dead() -> Int { 1 }\n",
+        },
+        LanguageSmokeFixture {
+            label: "php",
+            relative: "src/sample.php",
+            source: "<?php function dead() { return 1; }\n",
+        },
+        LanguageSmokeFixture {
+            label: "lua",
+            relative: "src/sample.lua",
+            source: "function dead() return 1 end\n",
+        },
+        LanguageSmokeFixture {
+            label: "perl",
+            relative: "src/sample.pl",
+            source: "sub dead { return 1; }\n",
+        },
+        LanguageSmokeFixture {
+            label: "yaml",
+            relative: "config/sample.yaml",
+            source: "dead: true\n",
+        },
+    ];
+
+    for fixture in fixtures {
+        let (_temp_dir, root, paths) = fixture_project(&[(fixture.relative, fixture.source)]);
+        let graph = snapshot(
+            paths.clone(),
+            vec![export(&root, fixture.relative, "dead", "function", 1)],
+            Vec::new(),
+            Vec::new(),
+        );
+
+        let success = scan(job(&root, paths, graph));
+
+        assert_eq!(
+            success.aggregate["count"], 1,
+            "{} aggregate: {:#}",
+            fixture.relative, success.aggregate
+        );
+        assert_eq!(
+            success.aggregate["by_language"][fixture.label], 1,
+            "{} aggregate: {:#}",
+            fixture.relative, success.aggregate
+        );
+    }
 }
 
 fn job(
