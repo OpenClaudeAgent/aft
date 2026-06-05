@@ -14,7 +14,7 @@ use crate::parser::LangId;
 // overflow the stack and SIGABRT the entire bridge. Past this depth we stop
 // descending and treat the node as an opaque leaf. Kept well under the pool
 // stack budget (see dispatch.rs stack_size).
-const MAX_AST_WALK_DEPTH: u32 = 1_500;
+pub(crate) const MAX_AST_WALK_DEPTH: u32 = 1_500;
 
 /// Returns the tree-sitter node kind strings that represent call expressions
 /// for the given language.
