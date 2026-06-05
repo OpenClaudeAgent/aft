@@ -900,6 +900,24 @@ impl CallGraph {
         Ok(&self.data[&canon])
     }
 
+    /// Build and cache call data for a batch of files in parallel.
+    pub fn build_files_parallel(&mut self, files: &[PathBuf]) {
+        let missing = files
+            .iter()
+            .filter_map(|file| self.canonicalize(file).ok())
+            .filter(|file| !self.data.contains_key(file))
+            .collect::<Vec<_>>();
+
+        let built = missing
+            .par_iter()
+            .filter_map(|file| build_file_data(file).ok().map(|data| (file.clone(), data)))
+            .collect::<Vec<_>>();
+
+        for (file, data) in built {
+            self.data.insert(file, data);
+        }
+    }
+
     /// Resolve a user-provided symbol query to the unique scoped symbol identity
     /// used internally by the call graph.
     pub fn resolve_symbol_query(&mut self, file: &Path, symbol: &str) -> Result<String, AftError> {
