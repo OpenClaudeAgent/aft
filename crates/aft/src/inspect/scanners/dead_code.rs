@@ -9,7 +9,7 @@ use serde_json::json;
 
 use crate::cache_freshness::{self, FileFreshness};
 use crate::callgraph::{resolve_module_path, resolve_reexported_symbol_target};
-use crate::calls::extract_type_references;
+use crate::calls::{extract_type_references, extract_typed_dispatch_hints};
 use crate::imports::{parse_imports, specifier_imported_name, specifier_local_name};
 use crate::inspect::job::{is_test_support_file, DISPATCHED_CALLEE_SEPARATOR};
 use crate::inspect::{
@@ -28,6 +28,13 @@ type ExportNode = (String, String);
 struct ImportedExportLiveness {
     root_exports: Vec<ImportedExportContribution>,
     namespace_exports: Vec<ImportedExportContribution>,
+}
+
+#[derive(Default)]
+struct ParseSideChannels {
+    type_ref_names: BTreeSet<String>,
+    typed_dispatch_edges: Vec<InternalCall>,
+    typed_dispatch_method_names: BTreeSet<String>,
 }
 
 pub fn run_dead_code_scan(job: &InspectJob) -> InspectResult {
@@ -163,6 +170,14 @@ fn gather_file_contribution(
         exported_symbols_by_file,
         default_export_symbols_by_file,
     ));
+    let parse_side_channels = collect_parse_side_channels(
+        &job.project_root,
+        file,
+        &file_name,
+        exported_symbols_by_file,
+    );
+    let typed_dispatch_method_names = parse_side_channels.typed_dispatch_method_names;
+    internal_calls.extend(parse_side_channels.typed_dispatch_edges);
     internal_calls.sort_by(|left, right| {
         left.caller_symbol
             .cmp(&right.caller_symbol)
@@ -191,7 +206,7 @@ fn gather_file_contribution(
         exported_symbols_by_file,
         default_export_symbols_by_file,
     );
-    let type_ref_names = collect_type_ref_names(file);
+    let type_ref_names = parse_side_channels.type_ref_names;
 
     let liveness_roots = liveness_roots_for_file(
         &file_name,
@@ -234,6 +249,9 @@ fn gather_file_contribution(
     });
     if !dispatched_method_names.is_empty() {
         payload["dispatched_method_names"] = json!(dispatched_method_names);
+    }
+    if !typed_dispatch_method_names.is_empty() {
+        payload["typed_dispatch_method_names"] = json!(typed_dispatch_method_names);
     }
     if !imported_export_liveness.root_exports.is_empty() {
         payload["imported_exports"] = json!(imported_export_liveness
@@ -307,8 +325,10 @@ pub(crate) fn aggregate_dead_code_contributions_with_limit(
 
     let edges_by_source = edges_by_source(&parsed);
     let dispatched_method_names = collect_dispatched_method_names(&parsed);
+    let typed_dispatch_method_names = collect_typed_dispatch_method_names(&parsed);
     let reachable = reachable_exports(&parsed, &edges_by_source, &dispatched_method_names);
     let referenced_type_names = collect_referenced_type_names(&parsed);
+    let type_like_export_name_counts = type_like_export_name_counts(&parsed);
 
     let mut by_language: BTreeMap<String, usize> = BTreeMap::new();
     let mut count = 0usize;
@@ -327,13 +347,19 @@ pub(crate) fn aggregate_dead_code_contributions_with_limit(
             let node = (contribution.file.clone(), export.symbol.clone());
             if reachable.contains(&node)
                 || is_public_api_file
-                || dispatched_method_names.contains(symbol_liveness_name(&export.symbol))
+                || (dispatched_method_names.contains(symbol_liveness_name(&export.symbol))
+                    && !typed_dispatch_method_names.contains(symbol_liveness_name(&export.symbol)))
             {
                 continue;
             }
 
             if (export.is_type_like || is_type_like_kind(&export.kind))
                 && referenced_type_names.contains(symbol_liveness_name(&export.symbol))
+                && type_like_export_name_counts
+                    .get(symbol_liveness_name(&export.symbol))
+                    .copied()
+                    .unwrap_or_default()
+                    == 1
             {
                 continue;
             }
@@ -404,6 +430,20 @@ fn collect_dispatched_method_names(contributions: &[DeadCodeContribution]) -> BT
         .collect()
 }
 
+fn collect_typed_dispatch_method_names(contributions: &[DeadCodeContribution]) -> BTreeSet<String> {
+    if !contributions
+        .iter()
+        .any(|contribution| !contribution.typed_dispatch_method_names.is_empty())
+    {
+        return BTreeSet::new();
+    }
+
+    contributions
+        .iter()
+        .flat_map(|contribution| contribution.typed_dispatch_method_names.iter().cloned())
+        .collect()
+}
+
 fn collect_referenced_type_names(contributions: &[DeadCodeContribution]) -> BTreeSet<String> {
     // A type-like export is live if it is referenced in type position ANYWHERE
     // in the project — not only from call-reachable files. Filtering by
@@ -419,6 +459,20 @@ fn collect_referenced_type_names(contributions: &[DeadCodeContribution]) -> BTre
         .iter()
         .flat_map(|contribution| contribution.type_ref_names.iter().cloned())
         .collect()
+}
+
+fn type_like_export_name_counts(contributions: &[DeadCodeContribution]) -> BTreeMap<String, usize> {
+    let mut counts = BTreeMap::new();
+    for contribution in contributions {
+        for export in &contribution.exports {
+            if export.is_type_like || is_type_like_kind(&export.kind) {
+                *counts
+                    .entry(symbol_liveness_name(&export.symbol).to_string())
+                    .or_default() += 1;
+            }
+        }
+    }
+    counts
 }
 
 fn reachable_exports(
@@ -615,6 +669,78 @@ fn reexport_liveness_edges(
             default_export_symbols_by_file,
         ),
         _ => Vec::new(),
+    }
+}
+
+fn collect_parse_side_channels(
+    project_root: &Path,
+    file: &Path,
+    file_name: &str,
+    exported_symbols_by_file: &BTreeMap<String, BTreeSet<String>>,
+) -> ParseSideChannels {
+    let Some(lang) = detect_language(file) else {
+        return ParseSideChannels::default();
+    };
+    let Ok(source) = fs::read_to_string(file) else {
+        return ParseSideChannels::default();
+    };
+    let grammar = grammar_for(lang);
+    let mut parser = tree_sitter::Parser::new();
+    if parser.set_language(&grammar).is_err() {
+        return ParseSideChannels::default();
+    }
+    let Some(tree) = parser.parse(&source, None) else {
+        return ParseSideChannels::default();
+    };
+
+    let type_ref_names = if supports_type_refs(lang) {
+        extract_type_references(&source, tree.root_node(), lang)
+    } else {
+        BTreeSet::new()
+    };
+
+    let hints = extract_typed_dispatch_hints(&source, tree.root_node(), lang);
+    if hints.receiver_types.is_empty() || hints.method_calls.is_empty() {
+        return ParseSideChannels {
+            type_ref_names,
+            ..ParseSideChannels::default()
+        };
+    }
+    let receiver_types = hints
+        .receiver_types
+        .into_iter()
+        .map(|hint| (hint.receiver, hint.type_name))
+        .collect::<BTreeMap<_, _>>();
+    let Some(exports) = exported_symbols_by_file.get(file_name) else {
+        return ParseSideChannels {
+            type_ref_names,
+            ..ParseSideChannels::default()
+        };
+    };
+
+    let typed_dispatch_edges = hints
+        .method_calls
+        .into_iter()
+        .filter_map(|call| {
+            let type_name = receiver_types.get(&call.receiver)?;
+            let target = format!("{type_name}.{}", call.method_name);
+            exports.contains(&target).then(|| InternalCall {
+                caller_symbol: call.caller_symbol,
+                file: relative_path(project_root, file),
+                symbol: target,
+                line: call.line,
+            })
+        })
+        .collect::<Vec<_>>();
+    let typed_dispatch_method_names = typed_dispatch_edges
+        .iter()
+        .map(|edge| symbol_liveness_name(&edge.symbol).to_string())
+        .collect::<BTreeSet<_>>();
+
+    ParseSideChannels {
+        type_ref_names,
+        typed_dispatch_edges,
+        typed_dispatch_method_names,
     }
 }
 
@@ -1417,7 +1543,7 @@ fn symbol_liveness_name(symbol: &str) -> &str {
 fn is_type_like_kind(kind: &str) -> bool {
     matches!(
         kind,
-        "struct" | "enum" | "trait" | "type" | "type_alias" | "interface"
+        "class" | "struct" | "enum" | "trait" | "type" | "type_alias" | "interface"
     )
 }
 
@@ -1577,25 +1703,6 @@ fn language_for_file(file: &str) -> &'static str {
     }
 }
 
-fn collect_type_ref_names(file: &Path) -> BTreeSet<String> {
-    let Some(lang) = detect_language(file).filter(|lang| supports_type_refs(*lang)) else {
-        return BTreeSet::new();
-    };
-    let Ok(source) = fs::read_to_string(file) else {
-        return BTreeSet::new();
-    };
-    let grammar = grammar_for(lang);
-    let mut parser = tree_sitter::Parser::new();
-    if parser.set_language(&grammar).is_err() {
-        return BTreeSet::new();
-    }
-    let Some(tree) = parser.parse(&source, None) else {
-        return BTreeSet::new();
-    };
-
-    extract_type_references(&source, tree.root_node(), lang)
-}
-
 fn supports_type_refs(lang: LangId) -> bool {
     matches!(
         lang,
@@ -1605,6 +1712,7 @@ fn supports_type_refs(lang: LangId) -> bool {
             | LangId::Python
             | LangId::Rust
             | LangId::Go
+            | LangId::Java
     )
 }
 
@@ -1674,6 +1782,8 @@ struct DeadCodeContribution {
     dispatched_method_names: Vec<String>,
     #[serde(default)]
     type_ref_names: Vec<String>,
+    #[serde(default)]
+    typed_dispatch_method_names: Vec<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]

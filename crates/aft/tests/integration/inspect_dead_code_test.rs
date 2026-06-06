@@ -235,6 +235,38 @@ fn inspect_dead_code_keeps_same_name_exports_distinct() {
 }
 
 #[test]
+fn inspect_dead_code_uses_typed_dispatch_to_keep_only_matching_method_live() {
+    let (_temp_dir, root, paths) = fixture_project(&[
+        (
+            "src/live.ts",
+            "export function main(registry: LiveRegistry) { return registry.handle(); }\nexport class LiveRegistry { handle() { return 1; } }\n",
+        ),
+        (
+            "src/dead.ts",
+            "export class DeadRegistry { handle() { return 2; } }\n",
+        ),
+    ]);
+    let graph = snapshot(
+        paths.clone(),
+        vec![
+            export(&root, "src/live.ts", "main", "function", 1),
+            export(&root, "src/live.ts", "LiveRegistry.handle", "method", 2),
+            export(&root, "src/dead.ts", "DeadRegistry.handle", "method", 1),
+        ],
+        vec![outbound(&root, "src/live.ts", "main", "registry.handle", 1)],
+        vec![root.join("src/live.ts")],
+    );
+
+    let success = scan(job(&root, paths, Some(graph)));
+
+    assert_eq!(success.aggregate["count"], 1, "{:#}", success.aggregate);
+    assert_eq!(
+        success.aggregate["items"][0],
+        json!({"file": "src/dead.ts", "symbol": "DeadRegistry.handle", "kind": "method", "line": 1})
+    );
+}
+
+#[test]
 fn inspect_dead_code_attributes_calls_to_recorded_caller_symbol() {
     let (_temp_dir, root, paths) = fixture_project(&[
         (
@@ -341,6 +373,57 @@ fn inspect_dead_code_reports_unreachable_cycle_exports() {
             ("src/b.ts".to_string(), "b".to_string()),
         ])
     );
+}
+
+#[test]
+fn inspect_dead_code_does_not_keep_ambiguous_same_name_type_exports_live() {
+    let (_temp_dir, root, paths) = fixture_project(&[
+        ("src/live.ts", "export interface User { id: string; }\n"),
+        ("src/dead.ts", "export interface User { id: string; }\n"),
+        (
+            "src/consumer.ts",
+            "import type { User } from './live';\nexport function main() { return 1; }\ntype CurrentUser = User;\n",
+        ),
+    ]);
+    let graph = snapshot(
+        paths.clone(),
+        vec![
+            export(&root, "src/live.ts", "User", "interface", 1),
+            export(&root, "src/dead.ts", "User", "interface", 1),
+            export(&root, "src/consumer.ts", "main", "function", 2),
+        ],
+        Vec::new(),
+        vec![root.join("src/consumer.ts")],
+    );
+
+    let success = scan(job(&root, paths, Some(graph)));
+
+    assert_eq!(success.aggregate["count"], 1, "{:#}", success.aggregate);
+    assert_eq!(
+        success.aggregate["items"][0],
+        json!({"file": "src/dead.ts", "symbol": "User", "kind": "interface", "line": 1})
+    );
+}
+
+#[test]
+fn inspect_dead_code_keeps_class_export_live_when_used_as_type() {
+    let (_temp_dir, root, paths) = fixture_project(&[(
+        "src/user.ts",
+        "export class User { id = ''; }\nexport function main(user: User) { return user.id; }\n",
+    )]);
+    let graph = snapshot(
+        paths.clone(),
+        vec![
+            export(&root, "src/user.ts", "User", "class", 1),
+            export(&root, "src/user.ts", "main", "function", 2),
+        ],
+        Vec::new(),
+        vec![root.join("src/user.ts")],
+    );
+
+    let success = scan(job(&root, paths, Some(graph)));
+
+    assert_eq!(success.aggregate["count"], 0, "{:#}", success.aggregate);
 }
 
 #[test]
@@ -945,7 +1028,7 @@ fn inspect_dead_code_contribution_shape_matches_contract() {
         json!({
             "file": "src/foo.ts",
             "exports": [
-                {"symbol": "Foo", "kind": "class", "line": 1, "is_entry_point": false},
+                {"symbol": "Foo", "kind": "class", "line": 1, "is_entry_point": false, "is_type_like": true},
                 {"symbol": "helper", "kind": "function", "line": 2, "is_entry_point": false}
             ],
             "internal_calls": [
