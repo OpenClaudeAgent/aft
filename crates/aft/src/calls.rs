@@ -14,7 +14,7 @@ use crate::parser::{node_text, LangId};
 // overflow the stack and SIGABRT the entire bridge. Past this depth we stop
 // descending and treat the node as an opaque leaf. Kept well under the pool
 // stack budget (see dispatch.rs stack_size).
-const MAX_AST_WALK_DEPTH: u32 = 1_500;
+pub(crate) const MAX_AST_WALK_DEPTH: u32 = 1_500;
 
 /// Returns the tree-sitter node kind strings that represent call expressions
 /// for the given language.
@@ -712,6 +712,18 @@ fn collect_calls_full(
     call_kinds: &[&str],
     results: &mut Vec<(String, String, u32, usize, usize)>,
 ) {
+    collect_calls_full_at_depth(node, source, byte_start, byte_end, call_kinds, results, 0);
+}
+
+fn collect_calls_full_at_depth(
+    node: tree_sitter::Node,
+    source: &str,
+    byte_start: usize,
+    byte_end: usize,
+    call_kinds: &[&str],
+    results: &mut Vec<(String, String, u32, usize, usize)>,
+    depth: u32,
+) {
     let node_start = node.start_byte();
     let node_end = node.end_byte();
 
@@ -734,16 +746,21 @@ fn collect_calls_full(
         }
     }
 
+    if depth >= MAX_AST_WALK_DEPTH {
+        return;
+    }
+
     let mut cursor = node.walk();
     if cursor.goto_first_child() {
         loop {
-            collect_calls_full(
+            collect_calls_full_at_depth(
                 cursor.node(),
                 source,
                 byte_start,
                 byte_end,
                 call_kinds,
                 results,
+                depth + 1,
             );
             if !cursor.goto_next_sibling() {
                 break;
@@ -829,6 +846,27 @@ mod tests {
             .expect("spawn bounded-stack worker")
             .join()
             .expect("deep call walk must not overflow the bounded stack");
+    }
+
+    #[test]
+    fn extract_calls_full_deep_tree_does_not_overflow_bounded_stack() {
+        let source = deeply_nested_calls(6_000);
+        let tree = parse_typescript(&source);
+
+        std::thread::Builder::new()
+            .stack_size(2 * 1024 * 1024)
+            .spawn(move || {
+                let _ = extract_calls_full(
+                    &source,
+                    tree.root_node(),
+                    0,
+                    source.len(),
+                    LangId::TypeScript,
+                );
+            })
+            .expect("spawn bounded-stack worker")
+            .join()
+            .expect("deep full-call walk must not overflow the bounded stack");
     }
 
     #[test]

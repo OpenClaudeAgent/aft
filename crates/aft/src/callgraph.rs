@@ -3204,6 +3204,7 @@ fn collect_calls_full_with_ranges(
         byte_end,
         &call_kinds,
         &mut results,
+        0,
     );
     results
 }
@@ -3215,6 +3216,7 @@ fn collect_calls_full_with_ranges_inner(
     byte_end: usize,
     call_kinds: &[&str],
     results: &mut Vec<CallSiteWithRange>,
+    depth: u32,
 ) {
     let node_start = node.start_byte();
     let node_end = node.end_byte();
@@ -3238,6 +3240,10 @@ fn collect_calls_full_with_ranges_inner(
         }
     }
 
+    if depth >= crate::calls::MAX_AST_WALK_DEPTH {
+        return;
+    }
+
     let mut cursor = node.walk();
     if cursor.goto_first_child() {
         loop {
@@ -3248,6 +3254,7 @@ fn collect_calls_full_with_ranges_inner(
                 byte_end,
                 call_kinds,
                 results,
+                depth + 1,
             );
             if !cursor.goto_next_sibling() {
                 break;
@@ -4649,8 +4656,53 @@ pub fn walk_project_files(root: &Path) -> impl Iterator<Item = PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::parser::grammar_for;
     use std::fs;
     use tempfile::TempDir;
+
+    fn deeply_nested_calls(depth: usize) -> String {
+        let mut source = String::with_capacity(depth * 3 + 32);
+        source.push_str("const x = ");
+        for _ in 0..depth {
+            source.push_str("f(");
+        }
+        source.push('a');
+        for _ in 0..depth {
+            source.push(')');
+        }
+        source.push_str(";\n");
+        source
+    }
+
+    fn parse_typescript(source: &str) -> tree_sitter::Tree {
+        let grammar = grammar_for(LangId::TypeScript);
+        let mut parser = tree_sitter::Parser::new();
+        parser
+            .set_language(&grammar)
+            .expect("typescript grammar should initialize");
+        parser.parse(source, None).expect("parse deep source")
+    }
+
+    #[test]
+    fn collect_calls_full_with_ranges_deep_tree_does_not_overflow_bounded_stack() {
+        let source = deeply_nested_calls(6_000);
+        let tree = parse_typescript(&source);
+
+        std::thread::Builder::new()
+            .stack_size(2 * 1024 * 1024)
+            .spawn(move || {
+                let _ = collect_calls_full_with_ranges(
+                    tree.root_node(),
+                    &source,
+                    0,
+                    source.len(),
+                    LangId::TypeScript,
+                );
+            })
+            .expect("spawn bounded-stack worker")
+            .join()
+            .expect("deep top-level full-call walk must not overflow the bounded stack");
+    }
 
     #[test]
     fn symbol_metadata_for_recovers_scoped_method_by_bare_name() {
