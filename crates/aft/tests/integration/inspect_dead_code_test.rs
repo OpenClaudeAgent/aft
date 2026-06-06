@@ -302,6 +302,105 @@ fn inspect_dead_code_attributes_calls_to_recorded_caller_symbol() {
 }
 
 #[test]
+fn inspect_dead_code_matches_snapshot_edges_to_relative_scope_files() {
+    let (_temp_dir, root, _paths) = fixture_project(&[
+        ("src/main.ts", "export function main() {\n  live();\n}\n"),
+        ("src/live.ts", "export function live() {}\n"),
+        ("src/dead.ts", "export function dead() {}\n"),
+    ]);
+    let scope_files = vec![
+        PathBuf::from("src/main.ts"),
+        PathBuf::from("src/live.ts"),
+        PathBuf::from("src/dead.ts"),
+    ];
+    let graph = snapshot(
+        vec![
+            root.join("src/main.ts"),
+            root.join("src/live.ts"),
+            root.join("src/dead.ts"),
+        ],
+        vec![
+            export(&root, "src/main.ts", "main", "function", 1),
+            export(&root, "src/live.ts", "live", "function", 1),
+            export(&root, "src/dead.ts", "dead", "function", 1),
+        ],
+        vec![outbound(
+            &root,
+            "src/main.ts",
+            "main",
+            &target(&root, "src/live.ts", "live"),
+            2,
+        )],
+        vec![root.join("src/main.ts")],
+    );
+
+    let success = scan(job(&root, scope_files, Some(graph)));
+    let dead_symbols = success.aggregate["items"]
+        .as_array()
+        .expect("items")
+        .iter()
+        .map(|item| item["symbol"].as_str().expect("symbol").to_string())
+        .collect::<BTreeSet<_>>();
+
+    assert_eq!(success.aggregate["count"], 1, "{:#}", success.aggregate);
+    assert!(!dead_symbols.contains("live"));
+    assert!(dead_symbols.contains("dead"));
+}
+
+#[test]
+fn inspect_dead_code_keeps_multiple_edges_from_same_caller_alive() {
+    let (_temp_dir, root, paths) = fixture_project(&[
+        (
+            "src/main.ts",
+            "export function main() {\n  liveA();\n  liveB();\n}\n",
+        ),
+        (
+            "src/live.ts",
+            "export function liveA() {}\nexport function liveB() {}\nexport function dead() {}\n",
+        ),
+    ]);
+    let graph = snapshot(
+        paths.clone(),
+        vec![
+            export(&root, "src/main.ts", "main", "function", 1),
+            export(&root, "src/live.ts", "liveA", "function", 1),
+            export(&root, "src/live.ts", "liveB", "function", 2),
+            export(&root, "src/live.ts", "dead", "function", 3),
+        ],
+        vec![
+            outbound(
+                &root,
+                "src/main.ts",
+                "main",
+                &target(&root, "src/live.ts", "liveA"),
+                2,
+            ),
+            outbound(
+                &root,
+                "src/main.ts",
+                "main",
+                &target(&root, "src/live.ts", "liveB"),
+                3,
+            ),
+        ],
+        vec![root.join("src/main.ts")],
+    );
+
+    let success = scan(job(&root, paths, Some(graph)));
+    let dead_symbols = success.aggregate["items"]
+        .as_array()
+        .expect("items")
+        .iter()
+        .map(|item| item["symbol"].as_str().expect("symbol").to_string())
+        .collect::<BTreeSet<_>>();
+
+    assert_eq!(success.aggregate["count"], 1, "{:#}", success.aggregate);
+    assert!(!dead_symbols.contains("liveA"));
+    assert!(!dead_symbols.contains("liveB"));
+    assert!(dead_symbols.contains("dead"));
+}
+
+#[test]
 fn inspect_dead_code_flags_binary_export_but_suppresses_library_public_api() {
     let (_temp_dir, root, paths) = fixture_project(&[
         (

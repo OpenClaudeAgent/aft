@@ -763,6 +763,12 @@ impl CallGraph {
             }
         }
 
+        if !is_js_ts_source_file(caller_file) {
+            return EdgeResolution::Unresolved {
+                callee_name: short_name.to_owned(),
+            };
+        }
+
         // Check namespace imports: "utils.foo" where utils is a namespace import
         if full_callee.contains('.') {
             let parts: Vec<&str> = full_callee.splitn(2, '.').collect();
@@ -3345,6 +3351,12 @@ fn is_rust_source_file(path: &Path) -> bool {
     path.extension().and_then(|ext| ext.to_str()) == Some("rs")
 }
 
+fn is_js_ts_source_file(path: &Path) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| JS_TS_EXTENSIONS.contains(&ext))
+}
+
 fn resolve_rust_cross_file_edge<F>(
     full_callee: &str,
     short_name: &str,
@@ -4746,6 +4758,56 @@ mod tests {
 
         // A genuinely-absent symbol still returns None (no false recovery).
         assert!(file_data.symbol_metadata_for("does_not_exist").is_none());
+    }
+
+    #[test]
+    fn non_js_ts_callers_do_not_use_js_ts_module_resolution() {
+        let dir = TempDir::new().unwrap();
+        let caller = dir.path().join("src/com/example/GwtTestSuite.java");
+        fs::create_dir_all(caller.parent().unwrap()).unwrap();
+        fs::write(&caller, "class GwtTestSuite {}").unwrap();
+        fs::write(
+            caller.parent().unwrap().join("utils.ts"),
+            "export function from() {}",
+        )
+        .unwrap();
+
+        let import_block = ImportBlock {
+            imports: vec![imports::ImportStatement {
+                module_path: "./utils".to_string(),
+                names: vec!["from".to_string()],
+                default_import: None,
+                namespace_import: None,
+                kind: imports::ImportKind::Value,
+                group: imports::ImportGroup::Internal,
+                byte_range: 0..31,
+                raw_text: "import { from } from './utils';".to_string(),
+                form: imports::ImportForm::Structured {
+                    named: vec!["from".to_string()],
+                    namespace: None,
+                    alias: None,
+                    modifiers: Vec::new(),
+                    import_kind: None,
+                },
+            }],
+            byte_range: Some(0..31),
+        };
+
+        let result = CallGraph::resolve_cross_file_edge_with_exports(
+            "from",
+            "from",
+            &caller,
+            &import_block,
+            |_path, _symbol| panic!("Java caller should not use JS/TS export resolution"),
+            |_path| panic!("Java caller should not use JS/TS default export resolution"),
+        );
+
+        assert_eq!(
+            result,
+            EdgeResolution::Unresolved {
+                callee_name: "from".to_string()
+            }
+        );
     }
 
     /// Create a temp directory with TypeScript files for testing.
