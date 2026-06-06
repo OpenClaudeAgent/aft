@@ -88,7 +88,10 @@ fn verify_file_inner(
     let new_mtime = metadata.modified().unwrap_or(UNIX_EPOCH);
     if new_size == cached.size && new_mtime == cached.mtime {
         if hash_matching_metadata {
-            if new_size > CONTENT_HASH_SIZE_CAP || cached.content_hash == zero_hash() {
+            if new_size > CONTENT_HASH_SIZE_CAP {
+                return FreshnessVerdict::HotFresh;
+            }
+            if cached.content_hash == zero_hash() {
                 return FreshnessVerdict::Stale;
             }
             return match hash_file_if_small(path, new_size) {
@@ -150,7 +153,7 @@ mod tests {
     }
 
     #[test]
-    fn strict_stale_when_large_file_hash_was_not_cached() {
+    fn strict_fresh_when_large_file_metadata_matches() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("big.bin");
         let original_mtime = filetime::FileTime::from_unix_time(1_700_000_000, 0);
@@ -162,7 +165,10 @@ mod tests {
         assert_eq!(fresh.size, CONTENT_HASH_SIZE_CAP + 1);
         assert_eq!(fresh.content_hash, zero_hash());
         assert_eq!(verify_file(&path, &fresh), FreshnessVerdict::HotFresh);
-        assert_eq!(verify_file_strict(&path, &fresh), FreshnessVerdict::Stale);
+        assert_eq!(
+            verify_file_strict(&path, &fresh),
+            FreshnessVerdict::HotFresh
+        );
     }
 
     #[test]

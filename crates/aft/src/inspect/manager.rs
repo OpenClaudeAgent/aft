@@ -19,6 +19,7 @@ use super::job::{
 use super::scanners::DEFAULT_EXPORT_MARKER_KIND;
 use crate::cache_freshness::{self, FileFreshness, FreshnessVerdict};
 use crate::callgraph::{is_bare_callee, resolve_symbol_query_in_data, CallGraph, EdgeResolution};
+use crate::parser::{detect_language, LangId};
 use crate::symbols::SymbolKind;
 
 const DEFAULT_SOFT_DEADLINE: Duration = Duration::from_secs(1);
@@ -428,6 +429,9 @@ impl InspectManager {
             .lock()
             .map(|guard| guard.contains_key(&key))
             .unwrap_or(false);
+        if in_flight {
+            return JobOutcome::Pending { in_flight };
+        }
         let cache = match InspectCache::open_readonly(
             snapshot.inspect_dir.clone(),
             snapshot.project_root.clone(),
@@ -1175,13 +1179,19 @@ fn build_tier2_callgraph_snapshot(
 
     let started = Instant::now();
     let mut graph = CallGraph::new(project_root.to_path_buf());
-    let graph_files = graph.project_files().to_vec();
+    let graph_files = graph
+        .project_files()
+        .iter()
+        .filter(|file| supports_dead_code_snapshot(file))
+        .cloned()
+        .collect::<Vec<_>>();
     // Interim #86 guard: the per-file parse + cross-file resolve loop below is the
     // unbounded multi-core CPU sink on large repos (the interactive call graph already
     // self-caps at the same threshold). Skipping above the cap returns None, which
     // dead_code surfaces honestly as `callgraph_available: false` rather than a partial
-    // (silently-corrupt) graph. The file-discovery walk above is cheap; the parse loop is
-    // the cost we avoid. `--force`/UNCAPPED (1e9) keeps full builds for benchmarks.
+    // (silently-corrupt) graph. The language filter above keeps non-dead-code inputs
+    // (Markdown, JSON, etc.) out of both the cap and the parse loop. `--force`/UNCAPPED
+    // (1e9) keeps full builds for benchmarks.
     if graph_files.len() > max_callgraph_files {
         crate::slog_info!(
             "tier2 dead_code: skipping callgraph snapshot — {} files exceeds max_callgraph_files={}; reporting dead_code as callgraph_unavailable (raise lsp.max_callgraph_files or scope the repo)",
@@ -1201,6 +1211,7 @@ fn build_tier2_callgraph_snapshot(
         .map(canonicalize_for_snapshot)
         .collect::<Vec<_>>();
     let resolved_entry_points = super::entry_points::resolve_entry_points(project_root);
+    graph.build_files_parallel(&graph_files);
 
     let mut exported_symbols = Vec::new();
     let mut outbound_calls = Vec::new();
@@ -1310,6 +1321,35 @@ fn build_tier2_callgraph_snapshot(
         outbound_calls,
         entry_points,
     }))
+}
+
+fn supports_dead_code_snapshot(file: &Path) -> bool {
+    matches!(
+        detect_language(file),
+        Some(
+            LangId::TypeScript
+                | LangId::Tsx
+                | LangId::JavaScript
+                | LangId::Python
+                | LangId::Rust
+                | LangId::Go
+                | LangId::C
+                | LangId::Cpp
+                | LangId::Zig
+                | LangId::CSharp
+                | LangId::Bash
+                | LangId::Solidity
+                | LangId::Vue
+                | LangId::Scala
+                | LangId::Java
+                | LangId::Ruby
+                | LangId::Kotlin
+                | LangId::Swift
+                | LangId::Php
+                | LangId::Lua
+                | LangId::Perl
+        )
+    )
 }
 
 fn canonicalize_for_snapshot(path: &PathBuf) -> PathBuf {
