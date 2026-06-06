@@ -46,6 +46,7 @@ mod import_golden_test;
 mod import_test;
 mod inline_symbol_test;
 mod inspect_command_test;
+mod inspect_dead_code_language_coverage_test;
 mod inspect_dead_code_test;
 mod inspect_dead_code_type_liveness_test;
 mod inspect_duplicates_test;
